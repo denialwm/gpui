@@ -198,7 +198,7 @@ impl PlatformTextSystem for CosmicTextSystem {
             font_ids.as_slice()
         } else {
             let font_ids =
-                state.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+                state.load_family(&font.family, &font.features, font.fallbacks.as_ref(), true)?;
             state.font_ids_by_family_cache.insert(key.clone(), font_ids);
             state.font_ids_by_family_cache[&key].as_ref()
         };
@@ -336,11 +336,14 @@ impl CosmicTextSystemState {
     }
 
     #[profiling::function]
+    /// Loads a family's faces. A `primary` face must have an 'm'; a family
+    /// loaded as another one's fallback, such as an emoji font, need not.
     fn load_family(
         &mut self,
         name: &str,
         features: &FontFeatures,
         fallbacks: Option<&FontFallbacks>,
+        primary: bool,
     ) -> Result<SmallVec<[FontId; 4]>> {
         let loaded_font_key = FontKey::new(
             SharedString::from(name.to_owned()),
@@ -363,8 +366,9 @@ impl CosmicTextSystemState {
                     let fb_ids = if let Some(cached) = self.font_ids_by_family_cache.get(&fb_key) {
                         cached.clone()
                     } else {
-                        let loaded = self.load_family(fallback_name, features, None)?;
-                        self.font_ids_by_family_cache.insert(fb_key, loaded.clone());
+                        let loaded = self.load_family(fallback_name, features, None, false)?;
+                        self.font_ids_by_family_cache
+                            .insert(fb_key.clone(), loaded.clone());
                         loaded
                     };
                     let Some(&fb_id) = fb_ids.first() else {
@@ -425,7 +429,8 @@ impl CosmicTextSystemState {
             // and emoji fonts often have no Latin glyphs, and they are exactly
             // what cosmic-text falls back to when the primary font lacks a
             // glyph.
-            if font.as_swash().charmap().map('m') == 0
+            if primary
+                && font.as_swash().charmap().map('m') == 0
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
             {
                 continue;
@@ -1062,7 +1067,14 @@ fn compute_run_spans(
     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
         let abs = run_offset + grapheme_idx;
         let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+        // VS16 asks for emoji presentation: a fallback that has the
+        // character, such as an emoji font, beats the primary's text glyph.
+        let emoji = grapheme
+            .contains('\u{FE0F}')
+            .then(|| fallback_chain.iter().position(|(id, _)| covers(*id, ch)))
+            .flatten();
+        let next_slot =
+            emoji.or_else(|| pick_covering_slot(ch, span_slot, primary, fallback_chain, covers));
         if next_slot == span_slot {
             continue;
         }
@@ -1845,6 +1857,25 @@ mod tests {
         let text = "hello";
         let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
+    }
+
+    #[test]
+    fn run_spans_send_emoji_presentation_to_a_covering_fallback() {
+        let primary = fid(0);
+        let fb = chain(&[1]);
+        // both cover the heart; only the primary covers plain text.
+        let covers = |id: FontId, ch: char| id == primary || ch == '\u{2764}';
+        let text = "a\u{2764}\u{FE0F}\u{2764}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        // the heart with VS16 takes the fallback; the bare one stays text.
+        assert_eq!(
+            spans.as_slice(),
+            &[
+                span(0, 1, None, primary),
+                span(1, 7, Some(0), fid(1)),
+                span(7, 10, None, primary),
+            ]
+        );
     }
 
     #[test]

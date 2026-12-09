@@ -59,6 +59,9 @@ impl DeviceErrorState {
 
     fn record(&self, error: String) {
         let mut last_error = self.last_error.lock();
+        if last_error.0 == 0 {
+            log::error!("first wgpu device error: {error}");
+        }
         last_error.0 = last_error.0.wrapping_add(1);
         last_error.1 = Some(error);
     }
@@ -208,7 +211,7 @@ impl WgpuContext {
         any(test, feature = "bench-support", feature = "test-support")
     ))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-        let instance = Self::instance(None);
+        let instance = Self::instance(wgpu::Backends::VULKAN | wgpu::Backends::GL, None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
@@ -442,6 +445,15 @@ impl WgpuContext {
             .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
 
         let mut required_features = wgpu::Features::empty();
+        // Vulkan takes the SPIR-V written at build time as is: wgpu then
+        // translates no WGSL at start.
+        if adapter.get_info().backend == wgpu::Backend::Vulkan
+            && adapter
+                .features()
+                .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+        {
+            required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
+        }
         // Lets benchmarks measure frames on the GPU when the adapter supports it.
         #[cfg(feature = "bench-support")]
         {
@@ -489,10 +501,17 @@ impl WgpuContext {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+    pub fn instance(
+        backends: wgpu::Backends,
+        display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
+    ) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            flags: wgpu::InstanceFlags::default(),
+            backends,
+            // Allow open-source Vulkan drivers whose Khronos conformance
+            // version is still 0 (such as Mesa PanVK on Mali-G68) instead of
+            // silently hiding them and falling back to OpenGL ES.
+            flags: wgpu::InstanceFlags::default()
+                | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,

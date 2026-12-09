@@ -8,24 +8,24 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur,
+    Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
+    CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree,
+    DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global,
+    GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero,
+    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1056,10 +1056,15 @@ pub(crate) struct Frame {
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    /// Indices into `mouse_listeners` that handle [`TouchDragEvent`].
+    pub(crate) touch_drag_listeners: Vec<usize>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
+    /// What replaying scroll views painted; see `crate::scroll_replay`.
+    pub(crate) scroll_regions: Vec<crate::scroll_replay::ScrollRegion>,
+    pub(crate) region_hitboxes: Vec<crate::scroll_replay::RegionHitbox>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
@@ -1114,10 +1119,13 @@ impl Frame {
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
             mouse_listeners: Vec::new(),
+            touch_drag_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
+            scroll_regions: Vec::new(),
+            region_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
@@ -1142,6 +1150,7 @@ impl Frame {
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
+        self.touch_drag_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
         self.input_handlers.clear();
@@ -1150,6 +1159,8 @@ impl Frame {
         self.painted_images.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
+        self.scroll_regions.clear();
+        self.region_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
         self.focus = None;
@@ -1525,6 +1536,7 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
+    svg_cache: FxHashMap<RenderSvgParams, Option<AtlasTile>>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -1542,6 +1554,7 @@ pub struct Window {
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    pub(crate) cull: crate::cull::Cull,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
     /// input session can restart the IME connection).
@@ -1566,10 +1579,14 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// How many screen units one of this window's own is: [`app_zoom`] when
+    /// it opened.
+    zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
+    pub(crate) keyboard_inset_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
@@ -1586,9 +1603,20 @@ pub struct Window {
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    /// Whether the scroll containers under a fling step moved their content,
+    /// `None` until one of them reports.
+    fling_step_moved: Option<bool>,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
+    /// The scroll region whose content is being prepainted.
+    pub(crate) recording_region: Option<usize>,
+    /// Whether a scroll asked for the rendered frame to be shown moved.
+    pub(crate) scroll_replay_pending: bool,
+    /// Whether the rendered frame is shown moved since it was drawn.
+    pub(crate) scroll_replayed: bool,
+    pub(crate) scroll_replayed_at: Instant,
+    pub(crate) scroll_settle: Option<Task<()>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -1871,6 +1899,54 @@ pub(crate) struct ElementStateBox {
     pub(crate) type_name: &'static str,
 }
 
+/// The zoom of windows opened from now on, as `f32` bits: 1.0.
+static APP_ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// Lays out the contents of every window opened after this call in units
+/// `zoom` screen units large: below 1 the app comes out smaller, above 1
+/// larger. It still draws at the screen's full resolution. Sizes, positions
+/// and input the window exchanges with the platform are converted, so the
+/// app sees only its own units. Values that are not finite and positive are
+/// ignored.
+pub fn set_app_zoom(zoom: f32) {
+    if zoom.is_finite() && zoom > 0.0 {
+        APP_ZOOM.store(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The zoom [`set_app_zoom`] set, 1 until it is called.
+pub fn app_zoom() -> f32 {
+    f32::from_bits(APP_ZOOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn zoom_point(point: Point<Pixels>, by: f32) -> Point<Pixels> {
+    point.map(|value| value * by)
+}
+
+fn zoom_size(size: Size<Pixels>, by: f32) -> Size<Pixels> {
+    size.map(|value| value * by)
+}
+
+fn zoom_bounds(bounds: Bounds<Pixels>, by: f32) -> Bounds<Pixels> {
+    Bounds {
+        origin: zoom_point(bounds.origin, by),
+        size: zoom_size(bounds.size, by),
+    }
+}
+
+/// `bounds` with only its size zoomed: its origin is on the screen.
+fn zoom_window_bounds(bounds: WindowBounds, by: f32) -> WindowBounds {
+    let size = |bounds: Bounds<Pixels>| Bounds {
+        origin: bounds.origin,
+        size: zoom_size(bounds.size, by),
+    };
+    match bounds {
+        WindowBounds::Windowed(bounds) => WindowBounds::Windowed(size(bounds)),
+        WindowBounds::Maximized(bounds) => WindowBounds::Maximized(size(bounds)),
+        WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(size(bounds)),
+    }
+}
+
 fn default_bounds(
     active_window_bounds: Option<WindowBounds>,
     display: Option<&dyn PlatformDisplay>,
@@ -1977,12 +2053,16 @@ impl Window {
             .as_ref()
             .map(|display| display.id())
             .or(target_display_id);
-        let window_bounds = window_bounds.unwrap_or_else(|| {
-            let active_window_bounds = active_window
-                .filter(|window| window.display_id() == display_id)
-                .map(Window::window_bounds);
-            default_bounds(active_window_bounds, display.as_deref())
-        });
+        let active_window_bounds = active_window
+            .filter(|window| window.display_id() == display_id)
+            .map(Window::window_bounds);
+        // Bounds the app asks for are in its own units; the default bounds
+        // and those of the active window are the screen's.
+        let zoom = app_zoom();
+        let window_bounds = window_bounds
+            .map(|bounds| zoom_window_bounds(bounds, zoom))
+            .unwrap_or_else(|| default_bounds(active_window_bounds, display.as_deref()));
+        let window_min_size = window_min_size.map(|size| zoom_size(size, zoom));
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -2014,11 +2094,11 @@ impl Window {
 
         let display_id = platform_window.display().map(|display| display.id());
         let sprite_atlas = platform_window.sprite_atlas();
-        let mouse_position = platform_window.mouse_position();
+        let mouse_position = zoom_point(platform_window.mouse_position(), zoom.recip());
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
-        let content_size = platform_window.content_size();
-        let scale_factor = platform_window.scale_factor();
+        let content_size = zoom_size(platform_window.content_size(), zoom.recip());
+        let scale_factor = platform_window.scale_factor() * zoom;
         let appearance = platform_window.appearance();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new(handle.window_id());
@@ -2251,15 +2331,18 @@ impl Window {
                     .log_err();
 
                 // Keep presenting briefly after high-rate input to prevent display
-                // underclocking, but subject to the same power limits as redraws.
+                // underclocking on macOS ProMotion displays, subject to the same
+                // power limits as redraws. On fixed-rate Wayland/Linux displays,
+                // re-presenting an unchanged scene wastes full GPU frames.
                 let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let present_for_high_rate_input = cfg!(target_os = "macos") && high_rate_input;
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
                     || has_next_frame_callbacks
                     || request_frame_options.require_presentation
                     || needs_present.get()
-                    || high_rate_input;
+                    || present_for_high_rate_input;
                 let has_frame_demand =
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
@@ -2355,7 +2438,7 @@ impl Window {
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
-                    || high_rate_input;
+                    || present_for_high_rate_input;
                 if should_draw {
                     measure("frame duration", || {
                         handle
@@ -2513,6 +2596,14 @@ impl Window {
                             handle.window_id()
                         )
                     })
+                    .log_err();
+            }
+        }));
+        platform_window.on_keyboard_inset_changed(Box::new({
+            let mut cx = cx.to_async();
+            move || {
+                handle
+                    .update(&mut cx, |_, window, cx| window.keyboard_inset_changed(cx))
                     .log_err();
             }
         }));
@@ -2737,6 +2828,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
+            svg_cache: FxHashMap::default(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -2750,6 +2842,7 @@ impl Window {
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            cull: crate::cull::Cull::default(),
             last_text_input_configuration: None,
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
@@ -2770,10 +2863,12 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom,
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
             button_layout_observers: SingleSubscriberSet::new(),
+            keyboard_inset_observers: SingleSubscriberSet::new(),
             active,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
@@ -2789,9 +2884,15 @@ impl Window {
                     .gestures()
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
+            fling_step_moved: None,
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
+            recording_region: None,
+            scroll_replay_pending: false,
+            scroll_replayed: false,
+            scroll_replayed_at: Instant::now(),
+            scroll_settle: None,
             refreshing: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
@@ -2857,7 +2958,7 @@ impl ContentMask<Pixels> {
 }
 
 impl Window {
-    fn mark_view_dirty(&mut self, view_id: EntityId) {
+    pub(crate) fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
         for view_id in self
@@ -3148,7 +3249,7 @@ impl Window {
     /// surface be moved out of others' exclusive zones, and -1 ignores reserved
     /// space and may extend under other surfaces. (Wayland layer-shell windows only)
     pub fn set_exclusive_zone(&self, zone: Pixels) {
-        self.platform_window.set_exclusive_zone(zone);
+        self.platform_window.set_exclusive_zone(zone * self.zoom);
     }
 
     /// Set which anchored edge a layer-shell surface's exclusive zone applies to.
@@ -3174,13 +3275,23 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        if self.zoom != 1.0 {
+            let region = region.map(|region| {
+                region
+                    .iter()
+                    .map(|bounds| zoom_bounds(*bounds, self.zoom))
+                    .collect::<Vec<_>>()
+            });
+            self.platform_window.set_input_region(region.as_deref());
+            return;
+        }
         self.platform_window.set_input_region(region);
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
     /// after it has been closed
     pub fn window_bounds(&self) -> WindowBounds {
-        self.platform_window.window_bounds()
+        zoom_window_bounds(self.platform_window.window_bounds(), self.zoom.recip())
     }
 
     pub(crate) fn display_id(&self) -> Option<DisplayId> {
@@ -3189,7 +3300,10 @@ impl Window {
 
     /// Return the `WindowBounds` excluding insets (Wayland and X11)
     pub fn inner_window_bounds(&self) -> WindowBounds {
-        self.platform_window.inner_window_bounds()
+        zoom_window_bounds(
+            self.platform_window.inner_window_bounds(),
+            self.zoom.recip(),
+        )
     }
 
     /// Encode the window's native restorable state into an opaque blob.
@@ -3453,16 +3567,16 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        let scale_factor = self.platform_window.scale_factor();
+        let scale_factor = self.platform_window.scale_factor() * self.zoom;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
         }
-        self.viewport_size = self.platform_window.content_size();
+        self.viewport_size = zoom_size(self.platform_window.content_size(), self.zoom.recip());
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = zoom_point(self.platform_window.mouse_position(), self.zoom.recip());
 
         self.refresh();
 
@@ -3539,12 +3653,26 @@ impl Window {
 
     /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
     pub fn bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.bounds()
+        let bounds = self.platform_window.bounds();
+        Bounds {
+            origin: bounds.origin,
+            size: zoom_size(bounds.size, self.zoom.recip()),
+        }
     }
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        let insets = self.platform_window.insets();
+        if self.zoom == 1.0 {
+            return insets;
+        }
+        let by = self.zoom.recip();
+        WindowInsets {
+            safe_area: insets.safe_area.map(|value| *value * by),
+            ime: insets.ime.map(|value| *value * by),
+            corner_radii: insets.corner_radii.map(|value| *value * by),
+            ..insets
+        }
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -3580,7 +3708,7 @@ impl Window {
 
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        self.platform_window.resize(zoom_size(size, self.zoom));
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -3614,6 +3742,39 @@ impl Window {
         self.appearance
     }
 
+    /// Lays this window out around the on-screen keyboard. The system stops
+    /// moving the window out of the keyboard's way and reports the covered
+    /// height through [`Window::keyboard_inset`] and
+    /// [`Context::observe_keyboard_inset`] instead; the window keeps its size,
+    /// so its content has to stay above that height. Returns `false` where the
+    /// platform cannot report the keyboard, which leaves the window as it was.
+    pub fn handle_keyboard_inset(&self) -> bool {
+        self.platform_window.handle_keyboard_inset()
+    }
+
+    /// How much of the bottom of this window the on-screen keyboard covers,
+    /// once [`Window::handle_keyboard_inset`] succeeded.
+    pub fn keyboard_inset(&self) -> crate::KeyboardInset {
+        let inset = self.platform_window.keyboard_inset();
+        crate::KeyboardInset {
+            height: inset.height / self.zoom,
+            ..inset
+        }
+    }
+
+    fn keyboard_inset_changed(&mut self, cx: &mut App) {
+        self.refresh();
+        self.keyboard_inset_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
+    }
+
+    /// How many screen units one of this window's own is: see
+    /// [`set_app_zoom`].
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
     /// Returns the size of the drawable area within the window.
     pub fn viewport_size(&self) -> Size<Pixels> {
         self.viewport_size
@@ -3625,7 +3786,10 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        zoom_bounds(
+            self.platform_window.visual_viewport_bounds(),
+            self.zoom.recip(),
+        )
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3633,7 +3797,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -3686,7 +3850,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(zoom_point(position, self.zoom))
     }
 
     /// Handle window movement for Linux and macOS.
@@ -3700,12 +3865,13 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window.set_client_inset(inset * self.zoom);
     }
 
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
-        self.platform_window.set_client_corner_radii(radii);
+        self.platform_window
+            .set_client_corner_radii(radii.map(|radius| *radius * self.zoom));
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -3742,7 +3908,8 @@ impl Window {
     /// Sets the position of the macOS traffic light buttons.
     #[cfg(target_os = "macos")]
     pub fn set_traffic_light_position(&self, position: Point<Pixels>) {
-        self.platform_window.set_traffic_light_position(position);
+        self.platform_window
+            .set_traffic_light_position(zoom_point(position, self.zoom));
     }
 
     /// Shows or hides the native macOS titlebar, including the traffic light buttons.
@@ -4195,10 +4362,39 @@ impl Window {
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
+        let glyphs_invalidated = self.sprite_atlas.take_glyphs_invalidated();
+        if glyphs_invalidated {
+            self.glyph_cache.clear();
+            self.svg_cache.clear();
+        }
+        // The rendered frame's sprites are still in the atlas.
+        let atlas_kept = !glyphs_invalidated && self.scale_factor == self.last_atlas_scale_factor;
+
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
         self.invalidate_entities();
+
+        // Only a scroll view moved: show the last frame moved.
+        if mem::take(&mut self.scroll_replay_pending)
+            && atlas_kept
+            && !self.refreshing
+            && self.dirty_views.is_empty()
+            && !cx.mode.skip_drawing()
+            && self.replay_scroll(cx)
+        {
+            self.invalidator.set_dirty(false);
+            self.needs_present.set(true);
+            #[cfg(feature = "profiler")]
+            {
+                let draw_duration = self
+                    .window_profiler
+                    .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
+                self.debug_frame_overlay.record_frame(draw_duration);
+            }
+            return arena_scope.exit(&cx.element_arena);
+        }
+        self.redraw_scroll_regions();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -4235,9 +4431,11 @@ impl Window {
                 });
                 self.sprite_atlas.take_glyphs_invalidated();
                 self.glyph_cache.clear();
+                self.svg_cache.clear();
                 self.last_atlas_scale_factor = scale_factor;
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
+                self.svg_cache.clear();
             }
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
@@ -4797,6 +4995,7 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        self.pin_scroll_region();
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4884,6 +5083,18 @@ impl Window {
                 .iter_mut()
                 .map(|handler| handler.take()),
         );
+        if !self.rendered_frame.touch_drag_listeners.is_empty() {
+            let base = self.next_frame.mouse_listeners.len();
+            let start = range.start.mouse_listeners_index;
+            let end = range.end.mouse_listeners_index;
+            for &idx in &self.rendered_frame.touch_drag_listeners {
+                if idx >= start && idx < end {
+                    self.next_frame
+                        .touch_drag_listeners
+                        .push(base + (idx - start));
+                }
+            }
+        }
         self.next_frame.mouse_listeners.extend(
             self.rendered_frame.mouse_listeners
                 [range.start.mouse_listeners_index..range.end.mouse_listeners_index]
@@ -4984,6 +5195,19 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// Invoke the given function with the given content mask in place of the current one,
+    /// not intersected with it.
+    pub(crate) fn with_replaced_content_mask<R>(
+        &mut self,
+        mask: ContentMask<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.content_mask_stack.push(mask);
+        let result = f(self);
+        self.content_mask_stack.pop();
+        result
     }
 
     /// Updates the global element offset relative to the current offset. This is used to implement
@@ -5318,6 +5542,7 @@ impl Window {
         content_mask: Option<ContentMask<Pixels>>,
     ) {
         self.invalidator.debug_assert_prepaint();
+        self.pin_scroll_region();
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
@@ -5392,6 +5617,33 @@ impl Window {
                 pad: 0,
             });
         }
+    }
+
+    /// Blur what is painted under `bounds` so far, inside its rounded
+    /// corners, by `blur_radius`: the backdrop of frosted glass. Paint it
+    /// before the element's background, which tints the blur. Renderers
+    /// that cannot read back what they drew leave it out.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        blur_radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let opacity = self.element_opacity();
+        if blur_radius <= px(0.) || opacity <= 0. {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        self.next_frame.scene.insert_primitive(BackdropBlur {
+            order: 0,
+            blur_radius: blur_radius.scale(scale_factor),
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: corner_radii.scale(scale_factor),
+            opacity,
+        });
     }
 
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
@@ -5858,16 +6110,22 @@ impl Window {
             }),
         };
 
-        let Some(tile) =
-            self.sprite_atlas
+        let tile = if let Some(cached) = self.svg_cache.get(&params) {
+            *cached
+        } else {
+            let tile = self
+                .sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
                     let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)?
                     else {
                         return Ok(None);
                     };
                     Ok(Some((size, Cow::Owned(bytes))))
-                })?
-        else {
+                })?;
+            self.svg_cache.insert(params, tile);
+            tile
+        };
+        let Some(tile) = tile else {
             return Ok(());
         };
         let content_mask = self.snapped_content_mask();
@@ -6118,6 +6376,15 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        self.request_layout_ref(&style, children, cx)
+    }
+
+    pub(crate) fn request_layout_ref(
+        &mut self,
+        style: &Style,
+        children: impl IntoIterator<Item = LayoutId>,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
         cx.layout_id_buffer.clear();
@@ -6128,7 +6395,7 @@ impl Window {
         let scope = self.element_id_stack.hash();
         self.layout_engine.as_mut().unwrap().request_layout(
             scope,
-            &style,
+            style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,
@@ -6276,6 +6543,23 @@ impl Window {
         bounds
     }
 
+    /// The margins of a laid-out node in the flow, in logical pixels; None
+    /// for one positioned absolutely or not displayed.
+    pub(crate) fn flow_margin(&self, layout_id: LayoutId) -> Option<Edges<Pixels>> {
+        let scale_factor = self.scale_factor();
+        let margin = self
+            .layout_engine
+            .as_ref()
+            .unwrap()
+            .flow_margin(layout_id)?;
+        Some(Edges {
+            top: px(margin.top / scale_factor),
+            right: px(margin.right / scale_factor),
+            bottom: px(margin.bottom / scale_factor),
+            left: px(margin.left / scale_factor),
+        })
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.
@@ -6285,6 +6569,7 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         let content_mask = self.content_mask();
+        let content_mask = self.region_hitbox_mask(bounds, content_mask);
         let id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
         let hitbox = Hitbox {
@@ -6446,6 +6731,11 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
+        if TypeId::of::<Event>() == TypeId::of::<crate::TouchDragEvent>() {
+            self.next_frame
+                .touch_drag_listeners
+                .push(self.next_frame.mouse_listeners.len());
+        }
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
@@ -6603,6 +6893,11 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        let event = if self.zoom == 1.0 {
+            event
+        } else {
+            event.zoomed(self.zoom.recip())
+        };
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -6881,7 +7176,9 @@ impl Window {
                 cx.propagate_event = true;
                 self.default_prevented = false;
                 let started = touch_drag.phase == crate::TouchPhase::Started;
-                self.dispatch_mouse_event(&touch_drag, cx);
+                if !self.rendered_frame.touch_drag_listeners.is_empty() {
+                    self.dispatch_mouse_event(&touch_drag, cx);
+                }
                 if started {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
@@ -6938,10 +7235,25 @@ impl Window {
         }));
     }
 
+    /// Records whether a scroll container moved its content for the scroll
+    /// event being dispatched; call it only for a nonzero delta on an axis
+    /// the container scrolls. A touch fling ends once a step moves nothing,
+    /// so the next touch is free to tap instead of catching a fling that has
+    /// already stopped at the end of its content.
+    pub fn report_scroll_movement(&mut self, moved: bool) {
+        self.fling_step_moved = Some(self.fling_step_moved.unwrap_or(false) || moved);
+    }
+
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
             if let Some(gesture) = window.touch_gestures.tick_momentum() {
+                window.fling_step_moved = None;
                 window.dispatch_recognized_touch_gesture(gesture, cx);
+                if window.fling_step_moved == Some(false)
+                    && let Some(end) = window.touch_gestures.stop_momentum()
+                {
+                    window.dispatch_recognized_touch_gesture(end, cx);
+                }
             }
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
@@ -6950,6 +7262,13 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        // What a frame shown moved registered is where it was painted.
+        if self.scroll_replayed
+            && !event.is::<crate::ScrollEvent>()
+            && self.invalidator.not_drawing()
+        {
+            self.draw(cx).clear(cx);
+        }
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -7661,6 +7980,13 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Focus the window with an activation token from another program, such
+    /// as the notification that asked for it (Wayland's xdg-activation). The
+    /// compositor honours it even while another window has focus.
+    pub fn activate_window_with_token(&self, token: String) {
+        self.platform_window.activate_with_token(token);
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();
@@ -7689,7 +8015,9 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
-                    window.platform_window.update_ime_position(bounds);
+                    window
+                        .platform_window
+                        .update_ime_position(zoom_bounds(bounds, window.zoom));
                 }
                 window.platform_window.set_input_handler(input_handler);
             }
@@ -10802,6 +11130,127 @@ mod tests {
                 (TouchPhase::Ended, px(40.)),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn a_fling_ends_when_its_content_stops(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let clicks = clicks.clone();
+            move |_, _| FlingRow { clicks }
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let has_momentum = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.touch_gestures.has_momentum()
+                })
+                .unwrap()
+        };
+        // Velocity comes from real event times, so the pan moves at a steady
+        // 2 px/ms; a fling to the right pushes against the row's left end.
+        let fling = |cx: &mut TestAppContext, from: f32, step: f32| {
+            dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, from);
+            for index in 1..=4 {
+                std::thread::sleep(Duration::from_millis(10));
+                dispatch_touch(
+                    window,
+                    cx,
+                    TouchId(1),
+                    TouchPhase::Moved,
+                    from + step * index as f32,
+                );
+            }
+            dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, from + step * 4.);
+        };
+
+        fling(cx, 10., 20.);
+        assert!(!has_momentum(cx));
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 10.);
+        assert_eq!(clicks.get(), 1);
+
+        // A fling the content follows keeps going.
+        fling(cx, 90., -20.);
+        assert!(has_momentum(cx));
+    }
+
+    struct FlingRow {
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for FlingRow {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .id("row")
+                .w(px(100.))
+                .h(px(50.))
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .id("content")
+                        .flex_none()
+                        .w(px(400.))
+                        .h(px(50.))
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn claimed_touch_drag_released_in_place_is_a_tap(cx: &mut TestAppContext) {
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let clicks = clicks.clone();
+            move |_, _| DraggedTarget { clicks }
+        });
+
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 12.);
+        dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 12.);
+        assert_eq!(clicks.borrow().as_slice(), [1, 2]);
+
+        // A drag that leaves the slop is no tap, even back where it began.
+        dispatch_touch(window, cx, TouchId(3), TouchPhase::Started, 100.);
+        dispatch_touch(window, cx, TouchId(3), TouchPhase::Moved, 160.);
+        dispatch_touch(window, cx, TouchId(3), TouchPhase::Moved, 100.);
+        dispatch_touch(window, cx, TouchId(3), TouchPhase::Ended, 100.);
+        assert_eq!(clicks.borrow().as_slice(), [1, 2]);
+    }
+
+    /// Claims every touch as a drag, and records the taps it gets anyway.
+    struct DraggedTarget {
+        clicks: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for DraggedTarget {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .id("target")
+                .w(px(200.))
+                .h(px(50.))
+                .on_click(move |event, _, _| clicks.borrow_mut().push(event.click_count()))
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        |_, _, window, _| {
+                            window.on_mouse_event(|event: &TouchDragEvent, phase, window, _| {
+                                if phase == DispatchPhase::Bubble
+                                    && event.phase == TouchPhase::Started
+                                {
+                                    window.prevent_default();
+                                }
+                            });
+                        },
+                    )
+                    .size_full(),
+                )
+        }
     }
 
     #[gpui::test]

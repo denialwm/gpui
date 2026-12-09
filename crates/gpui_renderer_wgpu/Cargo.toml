@@ -55,6 +55,10 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
+[build-dependencies]
+# The version wgpu uses, which writes the SPIR-V the way wgpu would.
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"] }
+
 [dev-dependencies]
 criterion.workspace = true
 gpui = { workspace = true, features = ["bench-support"] }

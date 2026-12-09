@@ -84,7 +84,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    disable_opaque_prepass: u32,
 }
 
 struct GammaParams {
@@ -553,20 +553,33 @@ fn quad_depth(quad_id: u32) -> f32 {
 
 // Opaque rectangles are drawn by the opaque pass instead of the quad pass.
 fn is_opaque_rectangle(quad: Quad) -> bool {
+    if (globals.disable_opaque_prepass != 0u) {
+        return false;
+    }
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
         && !has_rounded_corners(quad.corner_radii)
         && !has_border(quad.border_widths);
 }
 
+// What the fragment shader needs travels in flat varyings: reading the
+// instance from its storage buffer for every pixel costs milliseconds a frame
+// on tiled mobile GPUs (Adreno).
 struct QuadVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) border_color: vec4<f32>,
-    @location(1) @interpolate(flat) quad_id: u32,
+    // Whether the quad is a simple fill, its border style and its gradient's
+    // color space.
+    @location(1) @interpolate(flat) kind: vec3<u32>,
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
     @location(2) @interpolate(flat) background_color0: vec4<f32>,
     @location(3) @interpolate(flat) background_color1: vec4<f32>,
     @location(4) @interpolate(flat) background_tag: u32,
+    @location(5) @interpolate(flat) bounds: vec4<f32>,
+    @location(6) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(7) @interpolate(flat) border_widths: vec4<f32>,
+    // Gradient angle or pattern height, and the two stops' percentages.
+    @location(8) @interpolate(flat) gradient: vec3<f32>,
 }
 
 @vertex
@@ -586,21 +599,39 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 
     out.border_color = hsla_to_rgba(quad.border_color);
     let simple = !is_shaped(quad) && quad.background.tag == 0u;
-    out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
+    out.kind = vec3<u32>(select(0u, 1u, simple), quad.border_style,
+        quad.background.color_space);
     let background = prepare_background(quad.background);
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
     out.background_tag = background.tag;
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = vec4<f32>(quad.corner_radii.top_left, quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right, quad.corner_radii.bottom_left);
+    out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
+        quad.border_widths.bottom, quad.border_widths.left);
+    out.gradient = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
+        quad.background.colors[0].percentage, quad.background.colors[1].percentage);
     return out;
 }
 
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+    if (input.kind.x != 0u) {
         return blend_color(input.background_color0, 1.0);
     }
 
-    let quad = load_quad(input.quad_id);
+    var quad: Quad;
+    quad.border_style = input.kind.y;
+    quad.background.color_space = input.kind.z;
+    quad.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    quad.corner_radii = Corners(input.corner_radii.x, input.corner_radii.y,
+        input.corner_radii.z, input.corner_radii.w);
+    quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
+        input.border_widths.z, input.border_widths.w);
+    quad.background.gradient_angle_or_pattern_height = input.gradient.x;
+    quad.background.colors[0].percentage = input.gradient.y;
+    quad.background.colors[1].percentage = input.gradient.z;
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
@@ -992,6 +1023,169 @@ fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
     return input.color;
 }
 
+// Fast path for unshaped solid translucent rectangles (e.g. full-window fills
+// and rectangular backgrounds) without the full gradient/border/SDF shader.
+@vertex
+fn vs_simple_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueQuadVarying {
+    let quad = load_quad(instance_id);
+
+    var out = OpaqueQuadVarying();
+    if (is_opaque_rectangle(quad)) {
+        out.position = CULLED_POSITION;
+        return out;
+    }
+
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.position.z = quad_depth(instance_id);
+    out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
+    return out;
+}
+
+// Minimal fast path for borderless solid rounded quads (pills, chips, cards
+// without borders): 3 flat varyings, no border/gradient/pattern math.
+struct SolidRoundedNoBorderVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) fill_color: vec4<f32>,
+    @location(1) @interpolate(flat) bounds: vec4<f32>,
+    @location(2) @interpolate(flat) corner_radii: vec4<f32>,
+}
+
+@vertex
+fn vs_solid_rounded_noborder_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SolidRoundedNoBorderVarying {
+    let quad = load_quad(instance_id);
+
+    var out = SolidRoundedNoBorderVarying();
+    if (is_opaque_rectangle(quad)) {
+        out.position = CULLED_POSITION;
+        return out;
+    }
+
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.position.z = quad_depth(instance_id);
+    out.fill_color = hsla_to_rgba(quad.background.solid);
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = vec4<f32>(quad.corner_radii.top_left, quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right, quad.corner_radii.bottom_left);
+    return out;
+}
+
+@fragment
+fn fs_solid_rounded_noborder_quad(input: SolidRoundedNoBorderVarying) -> @location(0) vec4<f32> {
+    let half_size = input.bounds.zw * 0.5;
+    let center_to_point = (input.position.xy - input.bounds.xy) - half_size;
+    let corner_radii = Corners(input.corner_radii.x, input.corner_radii.y,
+        input.corner_radii.z, input.corner_radii.w);
+    let corner_radius = pick_corner_radius(center_to_point, corner_radii);
+    let corner_to_point = abs(center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+    let is_near_rounded_corner =
+        corner_center_to_point.x >= 0.0 && corner_center_to_point.y >= 0.0;
+    if (!is_near_rounded_corner && corner_to_point.x < -0.5 && corner_to_point.y < -0.5) {
+        return blend_color(input.fill_color, 1.0);
+    }
+    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    return blend_color(input.fill_color, saturate(0.5 - outer_sdf));
+}
+
+// Compact fast path for solid-color rounded and/or solid-bordered quads,
+// avoiding gradients, Oklab math, patterns, and dashed-border logic.
+struct SolidRoundedQuadVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) fill_color: vec4<f32>,
+    @location(1) @interpolate(flat) border_color: vec4<f32>,
+    @location(2) @interpolate(flat) bounds: vec4<f32>,
+    @location(3) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(4) @interpolate(flat) border_widths: vec4<f32>,
+}
+
+@vertex
+fn vs_solid_rounded_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> SolidRoundedQuadVarying {
+    let quad = load_quad(instance_id);
+
+    var out = SolidRoundedQuadVarying();
+    if (is_opaque_rectangle(quad)) {
+        out.position = CULLED_POSITION;
+        return out;
+    }
+
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    out.position.z = quad_depth(instance_id);
+    out.fill_color = hsla_to_rgba(quad.background.solid);
+    out.border_color = hsla_to_rgba(quad.border_color);
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = vec4<f32>(quad.corner_radii.top_left, quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right, quad.corner_radii.bottom_left);
+    out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
+        quad.border_widths.bottom, quad.border_widths.left);
+    return out;
+}
+
+@fragment
+fn fs_solid_rounded_quad(input: SolidRoundedQuadVarying) -> @location(0) vec4<f32> {
+    let half_size = input.bounds.zw * 0.5;
+    let center_to_point = (input.position.xy - input.bounds.xy) - half_size;
+    let antialias_threshold = 0.5;
+
+    let corner_radii = Corners(input.corner_radii.x, input.corner_radii.y,
+        input.corner_radii.z, input.corner_radii.w);
+    let corner_radius = pick_corner_radius(center_to_point, corner_radii);
+
+    let border = vec2<f32>(
+        select(input.border_widths.y, input.border_widths.w, center_to_point.x < 0.0),
+        select(input.border_widths.z, input.border_widths.x, center_to_point.y < 0.0));
+    let reduced_border = vec2<f32>(
+        select(border.x, -antialias_threshold, border.x == 0.0),
+        select(border.y, -antialias_threshold, border.y == 0.0));
+
+    let corner_to_point = abs(center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+    let is_near_rounded_corner =
+        corner_center_to_point.x >= 0.0 && corner_center_to_point.y >= 0.0;
+
+    let straight_border_inner_corner_to_point = corner_to_point + reduced_border;
+    let is_beyond_inner_straight_border =
+        straight_border_inner_corner_to_point.x > 0.0 ||
+        straight_border_inner_corner_to_point.y > 0.0;
+    let is_within_inner_straight_border =
+        straight_border_inner_corner_to_point.x < -antialias_threshold &&
+        straight_border_inner_corner_to_point.y < -antialias_threshold;
+
+    if (is_within_inner_straight_border && !is_near_rounded_corner) {
+        return blend_color(input.fill_color, 1.0);
+    }
+
+    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+    var inner_sdf = 0.0;
+    if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
+        inner_sdf = -max(straight_border_inner_corner_to_point.x,
+                         straight_border_inner_corner_to_point.y);
+    } else if (is_beyond_inner_straight_border) {
+        inner_sdf = -1.0;
+    } else if (reduced_border.x == reduced_border.y) {
+        inner_sdf = -(outer_sdf + reduced_border.x);
+    } else {
+        let ellipse_radii = max(vec2<f32>(0.0), corner_radius - reduced_border);
+        inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
+    }
+
+    let border_sdf = max(inner_sdf, outer_sdf);
+    var color = input.fill_color;
+    if (border_sdf < antialias_threshold) {
+        var border_color = input.border_color;
+        border_color.a *= saturate(antialias_threshold - inner_sdf);
+        color = over(input.fill_color, border_color);
+    }
+
+    return blend_color(color, saturate(antialias_threshold - outer_sdf));
+}
+
 // --- shadows --- //
 
 struct Shadow {
@@ -1012,14 +1206,19 @@ struct Shadow {
     pad: u32, // align to 8 bytes
 }
 
+// What the fragment shader needs travels in flat varyings, as for quads.
 struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) shadow_id: u32,
+    @location(1) @interpolate(flat) blur_radius_and_inset: vec2<f32>,
     @location(2) @interpolate(flat) blur_shape: vec4<f32>,
     @location(3) @interpolate(flat) blur_r1: vec4<f32>,
     @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
     @location(5) @interpolate(flat) blur_scale: vec4<f32>,
+    @location(6) @interpolate(flat) bounds: vec4<f32>,
+    @location(7) @interpolate(flat) corner_radii: vec4<f32>,
+    @location(8) @interpolate(flat) shape_bounds: vec4<f32>,
+    @location(9) @interpolate(flat) shape_corner_radii: vec4<f32>,
 }
 
 struct PreparedBlurredRoundedRect {
@@ -1065,6 +1264,16 @@ fn pick_corner(center_to_point: vec2<f32>, values: vec4<f32>) -> f32 {
     return pick_corner_radius(center_to_point, Corners(values.x, values.y, values.z, values.w));
 }
 
+// Zero-SFU minimax polynomial for erf(x): max error 0.0012 (< 0.15 LSB in 8-bit).
+fn erf_poly(x: f32) -> f32 {
+    let t = min(abs(x), 2.3);
+    let e = min(
+        t * (1.121547 + t * (0.067842 + t * (-0.589783 + t * (0.286291 - 0.043161 * t)))),
+        1.0,
+    );
+    return select(-e, e, x >= 0.0);
+}
+
 fn blurred_rounded_rect(center_to_point: vec2<f32>, prepared: PreparedBlurredRoundedRect) -> f32 {
     let r1 = pick_corner(center_to_point, prepared.r1);
     let exponent = pick_corner(center_to_point, prepared.exponent);
@@ -1095,7 +1304,14 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(shadow.color);
-    out.shadow_id = instance_id;
+    out.blur_radius_and_inset = vec2<f32>(shadow.blur_radius, f32(shadow.inset));
+    out.bounds = vec4<f32>(shadow.bounds.origin, shadow.bounds.size);
+    out.corner_radii = vec4<f32>(shadow.corner_radii.top_left, shadow.corner_radii.top_right,
+        shadow.corner_radii.bottom_right, shadow.corner_radii.bottom_left);
+    out.shape_bounds = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
+    out.shape_corner_radii = vec4<f32>(shadow.shape_corner_radii.top_left,
+        shadow.shape_corner_radii.top_right, shadow.shape_corner_radii.bottom_right,
+        shadow.shape_corner_radii.bottom_left);
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
                                             shadow.blur_radius);
     out.blur_shape = blur.shape;
@@ -1107,7 +1323,15 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
-    let shadow = load_shadow(input.shadow_id);
+    var shadow: Shadow;
+    shadow.blur_radius = input.blur_radius_and_inset.x;
+    shadow.inset = u32(input.blur_radius_and_inset.y);
+    shadow.bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    shadow.corner_radii = Corners(input.corner_radii.x, input.corner_radii.y,
+        input.corner_radii.z, input.corner_radii.w);
+    shadow.shape_bounds = Bounds(input.shape_bounds.xy, input.shape_bounds.zw);
+    shadow.shape_corner_radii = Corners(input.shape_corner_radii.x, input.shape_corner_radii.y,
+        input.shape_corner_radii.z, input.shape_corner_radii.w);
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
@@ -1128,6 +1352,64 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         alpha *= saturate(0.5 - element_distance);
     }
 
+    return blend_color(input.color, alpha);
+}
+
+// Compact fast path for uniform-radius blurred outer drop shadows
+// (`inset == 0 && blur_radius > 0` with equal corner radii): zero pow/log2/exp2/sqrt,
+// branchless cubic Lp-norm corner, uniform early-out on the second erf term.
+struct DropShadowVarying {
+    @builtin(position) position: vec4<f32>,
+    // Pre-scaled by `blur.scale` in the vertex shader (`a = color.a * scale`).
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    // `xy` = shape center, `zw` = `adjusted_half_size - r1`.
+    @location(1) @interpolate(flat) center_and_inner_half: vec4<f32>,
+    // `x` = r1, `y` = s_inv, `z` = min_edge * s_inv, `w` = c2 (cubic Lp corner coeff).
+    @location(2) @interpolate(flat) params: vec4<f32>,
+    // `c3` (cubic Lp corner coeff).
+    @location(3) @interpolate(flat) c3: f32,
+}
+
+@vertex
+fn vs_drop_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> DropShadowVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let shadow = load_shadow(instance_id);
+
+    var out = DropShadowVarying();
+    let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
+    out.position = to_device_position_impl(clipped.position);
+    let center = shadow.shape_bounds.origin + shadow.shape_bounds.size * 0.5;
+    let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
+                                            shadow.blur_radius);
+    let rgba = hsla_to_rgba(shadow.color);
+    let e = blur.exponent.x;
+    let inv_e = 1.0 / e;
+    let d1 = pow(2.0, inv_e) - 1.0;
+    let d5 = pow(1.0 + pow(0.5, e), inv_e) - 1.0;
+    let c2 = 8.0 * d5 - d1;
+    let c3 = 2.0 * d1 - 8.0 * d5;
+    out.color = vec4<f32>(rgba.rgb, rgba.a * blur.scale.x);
+    out.center_and_inner_half = vec4<f32>(center, blur.shape.xy - vec2<f32>(blur.r1.x));
+    out.params = vec4<f32>(blur.r1.x, blur.shape.z, blur.shape.w * blur.shape.z, c2);
+    out.c3 = c3;
+    return out;
+}
+
+@fragment
+fn fs_drop_shadow(input: DropShadowVarying) -> @location(0) vec4<f32> {
+    let p0 = abs(input.position.xy - input.center_and_inner_half.xy) - input.center_and_inner_half.zw;
+    let p1 = max(p0, vec2<f32>(0.0));
+    let m = max(p1.x, p1.y);
+    let n = min(p1.x, p1.y);
+    let r = n / max(m, 1e-6);
+    let d_pos = m * (1.0 + (r * r) * (input.params.w + input.c3 * r));
+    let d = d_pos + min(max(p0.x, p0.y), 0.0) - input.params.x;
+    let sd = input.params.y * d;
+    var hi = 1.0;
+    if (input.params.z < 4.6) {
+        hi = erf_poly(input.params.z + sd);
+    }
+    let alpha = hi - erf_poly(sd);
     return blend_color(input.color, alpha);
 }
 

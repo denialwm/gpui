@@ -763,7 +763,10 @@ impl BoundsTree {
         let max_intersecting = self.find_max_key(&new_bounds);
         let ordering = match &max_intersecting {
             None => 1,
-            Some((max_key, _)) if *max_key <= Key::new(max_key.ordering(), max_shared_kind) => {
+            Some((max_key, _))
+                if max_shared_kind != PrimitiveKind::BackdropBlur
+                    && *max_key <= Key::new(max_key.ordering(), max_shared_kind) =>
+            {
                 max_key.ordering()
             }
             Some((max_key, _)) => max_key.ordering() + 1,

@@ -38,7 +38,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -83,6 +83,7 @@ use xkbcommon::xkb::ffi::XKB_KEYMAP_FORMAT_TEXT_V1;
 use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
+    denial_insets::{DenialInsetsManagerV1, DenialKeyboardInsetV1, denial_keyboard_inset_v1},
     display::{WaylandDisplay, refresh_interval_from_millihertz},
     window::{ImeInput, WaylandWindowStatePtr},
 };
@@ -102,13 +103,13 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorStyle, DevicePixels,
+    ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TextInputConfiguration,
+    TouchEvent, TouchId, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -165,6 +166,28 @@ fn set_ime_cursor_rectangle(
         cursor_rectangle.width,
         cursor_rectangle.height,
     );
+}
+
+/// The text-input content type for a text region's preferences: a secret
+/// is a password, hidden from the input method and kept out of its memory.
+fn content_type(configuration: &TextInputConfiguration) -> (ContentHint, ContentPurpose) {
+    if configuration.secret {
+        return (
+            ContentHint::HiddenText | ContentHint::SensitiveData,
+            ContentPurpose::Password,
+        );
+    }
+    let mut hint = ContentHint::None;
+    if configuration.suggestions {
+        hint |= ContentHint::Completion | ContentHint::Spellcheck;
+    }
+    hint |= match configuration.autocapitalize {
+        Autocapitalize::None => ContentHint::None,
+        Autocapitalize::Words => ContentHint::Titlecase,
+        Autocapitalize::Sentences => ContentHint::AutoCapitalization,
+        Autocapitalize::Characters => ContentHint::Uppercase,
+    };
+    (hint, ContentPurpose::Normal)
 }
 
 fn update_ime_cursor_rectangle(
@@ -263,6 +286,7 @@ pub struct Globals {
     pub gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+    pub insets_manager: Option<DenialInsetsManagerV1>,
     pub executor: ForegroundExecutor,
     pub frame_ping: Ping,
 }
@@ -314,6 +338,8 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            // Version 2 added the keyboard inset; version 1 has nothing GPUI uses.
+            insets_manager: globals.bind(&qh, 2..=2, ()).ok(),
             executor,
             qh,
             frame_ping,
@@ -367,6 +393,16 @@ pub(crate) struct WaylandClientState {
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    // Surface for each in-flight touch, keyed by touch id. Only `Down` carries
+    // the surface, so we remember it to route later Motion/Up events to the
+    // window under that finger.
+    touch_surfaces: FxHashMap<u64, ObjectId>,
+    // Last known position for each in-flight touch, keyed by touch id. The
+    // recognizer resolves a tap from the *release* event's position, and
+    // wl_touch `Up` carries no coordinates, so we replay the finger's last
+    // reported position on release.
+    touch_positions: FxHashMap<u64, Point<Pixels>>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
@@ -637,13 +673,14 @@ impl WaylandClientStatePtr {
     /// Queue a retry tick for `surface_id` one refresh interval from now. An immediate
     /// retry would spin against the frame-rate throttle that deferred the draw in the
     /// first place.
-    pub fn schedule_frame_retry(&self, surface_id: &ObjectId) {
+    pub fn schedule_frame_retry(&self, surface_id: &ObjectId, interval: Option<Duration>) {
         let client = self.get_client();
         let state = client.borrow();
         let surface_id = surface_id.clone();
         let this = self.clone();
+        let interval = interval.unwrap_or(FRAME_RETRY_INTERVAL);
         if let Err(err) = state.loop_handle.insert_source(
-            Timer::from_duration(FRAME_RETRY_INTERVAL),
+            Timer::from_duration(interval),
             move |deadline, _, _| {
                 let Some(client) = this.0.upgrade() else {
                     return TimeoutAction::Drop;
@@ -721,10 +758,11 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
         let mut cursor_rectangle = None;
+        let mut configuration = TextInputConfiguration::default();
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
+            configuration = window.text_input_configuration();
             if let Some(area) = window.get_ime_area() {
                 let area = ImeCursorRectangle::from(area);
                 set_ime_cursor_rectangle(&text_input, area);
@@ -732,9 +770,27 @@ impl WaylandClientStatePtr {
             }
             state = client.borrow_mut();
         }
+        // Enabling resets the content type, so it goes with every enable.
+        let (hint, purpose) = content_type(&configuration);
+        text_input.set_content_type(hint, purpose);
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
+    }
+
+    /// Tells the input method what the focused text region holds, when the
+    /// region changes while input is enabled.
+    pub fn update_ime_content_type(&self, configuration: &TextInputConfiguration) {
+        let client = self.get_client();
+        let state = client.borrow();
+        if state.ime_enabled != Some(true) {
+            return;
+        }
+        if let Some(text_input) = &state.text_input {
+            let (hint, purpose) = content_type(configuration);
+            text_input.set_content_type(hint, purpose);
+            text_input.commit();
+        }
     }
 
     pub fn disable_ime(&self) {
@@ -1071,6 +1127,9 @@ impl WaylandConnection {
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
+            wl_touch: None,
+            touch_surfaces: FxHashMap::default(),
+            touch_positions: FxHashMap::default(),
             pinch_gesture: None,
             pinch_scale: 1.0,
             cursor_shape_device: None,
@@ -1682,6 +1741,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+delegate_noop!(WaylandClientStatePtr: ignore DenialInsetsManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
@@ -2028,6 +2088,129 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                let touch = seat.get_touch(qh, ());
+
+                if let Some(old_touch) = state.wl_touch.take() {
+                    old_touch.release();
+                }
+
+                state.wl_touch = Some(touch);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _wl_touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                state.serial_tracker.update(SerialKind::Touch, serial);
+                let touch_id = TouchId(id as u64);
+                // Only `Down` carries the touched surface; remember it so the
+                // follow-up Motion/Up events for this id can be routed to the
+                // window under that finger.
+                state.touch_surfaces.insert(touch_id.0, surface.id());
+
+                let position = point(px(x as f32), px(y as f32));
+                state.touch_positions.insert(touch_id.0, position);
+                if let Some(window) = get_window(&mut state, &surface.id()) {
+                    let input = PlatformInput::Touch(TouchEvent {
+                        id: touch_id,
+                        phase: TouchPhase::Started,
+                        position,
+                        predicted_position: None,
+                        force: None,
+                    });
+                    drop(state);
+                    window.handle_input(input);
+                }
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let touch_id = TouchId(id as u64);
+                let position = point(px(x as f32), px(y as f32));
+                state.touch_positions.insert(touch_id.0, position);
+
+                if let Some(surface_id) = state.touch_surfaces.get(&touch_id.0).cloned() {
+                    if let Some(window) = get_window(&mut state, &surface_id) {
+                        let input = PlatformInput::Touch(TouchEvent {
+                            id: touch_id,
+                            phase: TouchPhase::Moved,
+                            position,
+                            predicted_position: None,
+                            force: None,
+                        });
+                        drop(state);
+                        window.handle_input(input);
+                    }
+                }
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let touch_id = TouchId(id as u64);
+
+                if let Some(surface_id) = state.touch_surfaces.remove(&touch_id.0) {
+                    // Replay the finger's last reported position: wl_touch `Up`
+                    // carries no coordinates, and the recognizer resolves the
+                    // tap from this release position.
+                    let position = state
+                        .touch_positions
+                        .remove(&touch_id.0)
+                        .unwrap_or_default();
+                    if let Some(window) = get_window(&mut state, &surface_id) {
+                        let input = PlatformInput::Touch(TouchEvent {
+                            id: touch_id,
+                            phase: TouchPhase::Ended,
+                            position,
+                            predicted_position: None,
+                            force: None,
+                        });
+                        drop(state);
+                        window.handle_input(input);
+                    }
+                }
+            }
+            wl_touch::Event::Cancel => {
+                // Cancel carries no touch id: it ends every touch in flight,
+                // with no Up to follow, as when the compositor takes a touch
+                // for a system gesture. Each window has to hear about it, or
+                // its recognizer keeps waiting and swallows the next touch.
+                let mut positions = std::mem::take(&mut state.touch_positions);
+                let cancelled: Vec<_> = std::mem::take(&mut state.touch_surfaces)
+                    .into_iter()
+                    .filter_map(|(id, surface_id)| {
+                        let window = get_window(&mut state, &surface_id)?;
+                        Some((window, id, positions.remove(&id).unwrap_or_default()))
+                    })
+                    .collect();
+                drop(state);
+                for (window, id, position) in cancelled {
+                    window.handle_input(PlatformInput::Touch(TouchEvent {
+                        id: TouchId(id),
+                        phase: TouchPhase::Cancelled,
+                        position,
+                        predicted_position: None,
+                        force: None,
+                    }));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2860,6 +3043,27 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ObjectId> for Wayland
 
         drop(state);
         window.handle_fractional_scale_event(event);
+    }
+}
+
+impl Dispatch<DenialKeyboardInsetV1, ObjectId> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &DenialKeyboardInsetV1,
+        event: denial_keyboard_inset_v1::Event,
+        surface_id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+
+        let Some(window) = get_window(&mut state, surface_id) else {
+            return;
+        };
+
+        drop(state);
+        window.handle_keyboard_inset_event(event);
     }
 }
 

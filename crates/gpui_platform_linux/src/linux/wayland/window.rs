@@ -5,7 +5,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use calloop::ping::Ping;
@@ -33,15 +33,19 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{
+    denial_insets::{DenialKeyboardInsetV1, denial_keyboard_inset_v1},
+    display::WaylandDisplay,
+    serial::SerialKind,
+};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    FrameRequestSource, GpuSpecs, KeyboardInset, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -62,6 +66,7 @@ pub(crate) struct Callbacks {
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
+    keyboard_inset_changed: Option<Box<dyn FnMut()>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,8 +129,14 @@ pub struct WaylandWindowState {
     /// mustn't outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
     bounds: Bounds<Pixels>,
+    /// Whether the user may resize the window. A toplevel they may not keeps
+    /// the size the application gives it as its minimum and maximum.
+    resizable: bool,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
+    /// The focused text region's preferences, sent as the input method's
+    /// content type while this window has the keyboard.
+    text_input_configuration: TextInputConfiguration,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
@@ -146,6 +157,8 @@ pub struct WaylandWindowState {
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
+    keyboard_inset_object: Option<DenialKeyboardInsetV1>,
+    keyboard_inset: KeyboardInset,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
@@ -432,6 +445,14 @@ impl WaylandSurfaceState {
         }
     }
 
+    /// Makes a toplevel's minimum and maximum size this size. Other surfaces have none.
+    fn set_fixed_size(&self, width: i32, height: i32) {
+        if let WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { toplevel, .. }) = self {
+            toplevel.set_min_size(width, height);
+            toplevel.set_max_size(width, height);
+        }
+    }
+
     fn set_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
         match self {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
@@ -607,12 +628,19 @@ impl WaylandWindowState {
                 xdg_state.toplevel.set_app_id(app_id.clone());
             }
 
-            // Set max window size based on the GPU's maximum texture dimension.
-            // This prevents the window from being resized larger than what the GPU can render.
-            let max_texture_size = renderer.max_texture_size() as i32;
-            xdg_state
-                .toplevel
-                .set_max_size(max_texture_size, max_texture_size);
+            if options.is_resizable {
+                // Set max window size based on the GPU's maximum texture dimension.
+                // This prevents the window from being resized larger than what the GPU can render.
+                let max_texture_size = renderer.max_texture_size() as i32;
+                xdg_state
+                    .toplevel
+                    .set_max_size(max_texture_size, max_texture_size);
+            } else {
+                // A fixed size, as dialogs have: compositors float such a window at it.
+                let size = options.bounds.size.map(|v| (f32::from(v) as i32).max(1));
+                xdg_state.toplevel.set_min_size(size.width, size.height);
+                xdg_state.toplevel.set_max_size(size.width, size.height);
+            }
         }
 
         Ok(Self {
@@ -629,8 +657,10 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds,
+            resizable: options.is_resizable,
             scale: 1.0,
             input_handler: None,
+            text_input_configuration: TextInputConfiguration::default(),
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
@@ -651,6 +681,8 @@ impl WaylandWindowState {
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
+            keyboard_inset_object: None,
+            keyboard_inset: KeyboardInset::default(),
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
         })
@@ -700,6 +732,17 @@ impl WaylandWindowState {
             WindowDecorations::Server => px(0.0),
             WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
         }
+    }
+
+    fn retry_interval(&self) -> Option<std::time::Duration> {
+        self.display
+            .as_ref()
+            .and_then(|(_, display)| display.refresh_interval)
+            .or_else(|| {
+                self.client
+                    .sole_output()
+                    .and_then(|(_, display)| display.refresh_interval)
+            })
     }
 }
 
@@ -798,6 +841,10 @@ impl Drop for WaylandWindow {
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.kde_blur {
             blur.release();
+        }
+
+        if let Some(keyboard_inset) = &state.keyboard_inset_object {
+            keyboard_inset.destroy();
         }
 
         // Destroy background effects, this has no dependencies.
@@ -1006,8 +1053,9 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
+            let interval = state.retry_interval();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, interval);
             return;
         }
 
@@ -1015,8 +1063,9 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
+            let interval = state.retry_interval();
             drop(state);
-            client.schedule_frame_retry(&surface_id);
+            client.schedule_frame_retry(&surface_id, interval);
             return;
         }
 
@@ -1235,6 +1284,19 @@ impl WaylandWindowStatePtr {
             }
             update_window(self.state.borrow_mut());
             self.request_redraw();
+        }
+    }
+
+    pub fn handle_keyboard_inset_event(&self, event: denial_keyboard_inset_v1::Event) {
+        let denial_keyboard_inset_v1::Event::Inset { height, duration } = event;
+        self.state.borrow_mut().keyboard_inset = KeyboardInset {
+            height: px(height as f32),
+            duration: Duration::from_millis(duration.into()),
+        };
+        let callback = self.callbacks.borrow_mut().keyboard_inset_changed.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().keyboard_inset_changed = Some(fun);
         }
     }
 
@@ -1537,6 +1599,10 @@ impl WaylandWindowStatePtr {
         bounds
     }
 
+    pub fn text_input_configuration(&self) -> TextInputConfiguration {
+        self.state.borrow().text_input_configuration.clone()
+    }
+
     pub fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
@@ -1565,8 +1631,18 @@ impl WaylandWindowStatePtr {
         }
 
         let state = self.state.borrow_mut();
-        if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+        // A side of 0 is a layer surface waiting for the compositor to choose
+        // it; a viewport destination of 0 is a protocol error. The configure
+        // that brings the size sets the destination.
+        let (width, height) = (
+            f32::from(size.width) as i32,
+            f32::from(size.height) as i32,
+        );
+        if let Some(viewport) = &state.viewport
+            && width > 0
+            && height > 0
+        {
+            viewport.set_destination(width, height);
         }
         update_window(state);
     }
@@ -1841,6 +1917,12 @@ impl PlatformWindow for WaylandWindow {
             window_geometry.size.width,
             window_geometry.size.height,
         );
+        if !state.resizable {
+            // The application changes a fixed size; the user still cannot.
+            state
+                .surface_state
+                .set_fixed_size(window_geometry.size.width, window_geometry.size.height);
+        }
 
         state
             .globals
@@ -1927,6 +2009,13 @@ impl PlatformWindow for WaylandWindow {
                 token.set_surface(&state.surface);
             }
             token.commit();
+        }
+    }
+
+    fn activate_with_token(&self, token: String) {
+        let state = self.borrow();
+        if let Some(activation) = &state.globals.activation {
+            activation.activate(token, &state.surface);
         }
     }
 
@@ -2063,6 +2152,24 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+    }
+
+    fn handle_keyboard_inset(&self) -> bool {
+        let mut state = self.borrow_mut();
+        if state.keyboard_inset_object.is_none() {
+            state.keyboard_inset_object = state.globals.insets_manager.as_ref().map(|manager| {
+                manager.get_keyboard_inset(&state.surface, &state.globals.qh, state.surface.id())
+            });
+        }
+        state.keyboard_inset_object.is_some()
+    }
+
+    fn keyboard_inset(&self) -> KeyboardInset {
+        self.borrow().keyboard_inset
+    }
+
+    fn on_keyboard_inset_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().keyboard_inset_changed = Some(callback);
     }
 
     fn draw(&self, scene: &Scene) {
@@ -2279,6 +2386,16 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
         state.client.update_ime_position(bounds);
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        let mut state = self.borrow_mut();
+        state.text_input_configuration = configuration.clone();
+        if state.active {
+            let client = state.client.clone();
+            drop(state);
+            client.update_ime_content_type(&configuration);
+        }
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

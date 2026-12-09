@@ -1334,6 +1334,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// Activates the window with a token another program handed over, such
+    /// as the notification server that was tapped. Platforms without
+    /// activation tokens activate as usual.
+    fn activate_with_token(&self, _token: String) {
+        self.activate();
+    }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;
@@ -1414,6 +1420,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+    /// See [`Window::handle_keyboard_inset`]. Platforms that cannot report the
+    /// on-screen keyboard return `false` and leave the window as it was.
+    fn handle_keyboard_inset(&self) -> bool {
+        false
+    }
+    fn keyboard_inset(&self) -> KeyboardInset {
+        KeyboardInset::default()
+    }
+    fn on_keyboard_inset_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
@@ -2254,6 +2269,15 @@ impl From<TileId> for etagere::AllocId {
     }
 }
 
+/// `bounds` of a window's own units in the screen's, the window's zoom
+/// being `zoom`.
+fn zoomed_bounds(bounds: Bounds<Pixels>, zoom: f32) -> Bounds<Pixels> {
+    Bounds {
+        origin: bounds.origin.map(|value| value * zoom),
+        size: bounds.size.map(|value| value * zoom),
+    }
+}
+
 #[expect(missing_docs)]
 pub struct PlatformInputHandler {
     cx: AsyncWindowContext,
@@ -2370,7 +2394,12 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                let zoom = window.zoom();
+                self.handler
+                    .bounds_for_range(range_utf16, window, cx)
+                    .map(|bounds| zoomed_bounds(bounds, zoom))
+            })
             .ok()
             .flatten()
     }
@@ -2378,8 +2407,12 @@ impl PlatformInputHandler {
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| {
+                let zoom = window.zoom();
                 self.handler
                     .selection_bounds_for_range(range_utf16, window, cx)
+                    .into_iter()
+                    .map(|bounds| zoomed_bounds(bounds, zoom))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -2453,7 +2486,10 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = point.map(|value| value / window.zoom());
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
@@ -2778,6 +2814,9 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// Whether the region holds a secret, such as a password: input methods
+    /// should neither show nor remember what is typed.
+    pub secret: bool,
 }
 
 /// Automatic capitalization applied by software keyboards.
@@ -3119,6 +3158,17 @@ pub enum WindowAppearance {
     ///
     /// On macOS, this corresponds to the `NSAppearanceNameVibrantDark` appearance.
     VibrantDark,
+}
+
+/// How much of the bottom of a window the on-screen keyboard covers, see
+/// [`Window::handle_keyboard_inset`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct KeyboardInset {
+    /// The covered height, zero while the keyboard is hidden.
+    pub height: Pixels,
+    /// How long the system's keyboard motion toward `height` lasts. Animating
+    /// the layout over it keeps the window in step with the keyboard.
+    pub duration: Duration,
 }
 
 /// The appearance of the background of the window itself, when there is
