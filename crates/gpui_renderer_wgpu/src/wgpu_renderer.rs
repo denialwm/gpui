@@ -282,6 +282,54 @@ struct WgpuRendererCore {
     instance_staging: Vec<u8>,
     /// Last `GammaParams` uploaded to `globals_buffer` so unchanged frames skip the write.
     last_gamma_params: Option<GammaParams>,
+    /// The frame as it stood after batches that did not change, to copy
+    /// instead of drawing them again.
+    frame_snapshot: Option<FrameSnapshot>,
+    /// Each batch's prefix hash in the last frame that could read its frame.
+    prefix_hashes: Vec<u64>,
+    /// For how many frames before the last each prefix stayed the same.
+    prefix_ages: Vec<u32>,
+}
+
+/// The frame after its first `batches` batches, whose prefix hash was `key`.
+struct FrameSnapshot {
+    texture: wgpu::Texture,
+    batches: usize,
+    key: u64,
+}
+
+/// What the frame snapshot does in one frame.
+#[derive(Default)]
+struct SnapshotPlan {
+    /// Batches the snapshot stands in for: copied, not drawn. 0 for none.
+    reuse: usize,
+    /// Copy the frame into the snapshot before drawing this batch.
+    take: Option<usize>,
+}
+
+/// A frame takes a snapshot only when the batches it stands in for cover
+/// this many times the frame's pixels: a copy back costs about one frame's.
+const SNAPSHOT_MIN_COVERAGE: f32 = 1.5;
+
+/// A snapshot that still holds gives way to a longer one only once the
+/// longer prefix stayed the same for this many frames: something that
+/// settles, such as the last pixels of a slide, stops for a frame and moves
+/// again, and a snapshot taken then is lost with the one before it.
+const SNAPSHOT_GROW_AFTER_FRAMES: u32 = 6;
+
+/// Hashes 8 bytes at a time (FxHash's step): fast, and changes with every
+/// byte, which is all an equal-or-not test of a frame's batches needs.
+fn mix_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+        hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    let mut last = [0u8; 8];
+    last[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+    hash = (hash.rotate_left(5) ^ u64::from_le_bytes(last)).wrapping_mul(K);
+    (hash.rotate_left(5) ^ bytes.len() as u64).wrapping_mul(K)
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -1533,6 +1581,9 @@ impl WgpuRendererCore {
             max_texture_size,
             instance_staging: Vec::new(),
             last_gamma_params: None,
+            frame_snapshot: None,
+            prefix_hashes: Vec::new(),
+            prefix_ages: Vec::new(),
         }
     }
 
@@ -1630,11 +1681,198 @@ impl WgpuRendererCore {
             self.last_gamma_params = Some(gamma_params);
         }
 
-        self.record_frame(scene, target_view, readable, size, clear_color, queries)
-            .inspect_err(|_| {
-                // Queue writes are staged before encoding; flush them even if the frame fails.
-                self.resources.queue.submit(std::iter::empty());
+        let result = self.record_frame(scene, target_view, readable, size, clear_color, queries);
+        if result.is_err() {
+            // Queue writes are staged before encoding; flush them even if the frame fails.
+            self.resources.queue.submit(std::iter::empty());
+            // It may stand for a frame that was never drawn.
+            self.frame_snapshot = None;
+            self.prefix_hashes.clear();
+            self.prefix_ages.clear();
+        }
+        result
+    }
+
+    /// Plans this frame's snapshot. Frames that can be read and written back
+    /// hash their batches in order; the batches at the start that the last
+    /// frame drew alike are copied from a snapshot taken after them, as long
+    /// as they cost more than the copy. Only batches before `limit` count.
+    fn plan_snapshot(
+        &mut self,
+        scene: &Scene,
+        batches: &[PrimitiveBatch],
+        frame: Option<&wgpu::Texture>,
+        clear_color: wgpu::Color,
+        limit: usize,
+    ) -> SnapshotPlan {
+        let copyable = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+        let Some(frame) = frame.filter(|frame| frame.usage().contains(copyable)) else {
+            self.frame_snapshot = None;
+            self.prefix_hashes.clear();
+            self.prefix_ages.clear();
+            return SnapshotPlan::default();
+        };
+        let (width, height) = (frame.width() as f32, frame.height() as f32);
+        let area = |bounds: Bounds<ScaledPixels>| {
+            let w = bounds.right().0.min(width) - bounds.origin.x.0.max(0.0);
+            let h = bounds.bottom().0.min(height) - bounds.origin.y.0.max(0.0);
+            w.max(0.0) * h.max(0.0)
+        };
+        fn covered<T>(items: &[T], area: impl Fn(&T) -> f32) -> f32 {
+            items.iter().map(area).sum()
+        }
+
+        let mut hash = mix_bytes(
+            0,
+            bytemuck::cast_slice(&[
+                u64::from(frame.width()),
+                u64::from(frame.height()),
+                clear_color.r.to_bits(),
+                clear_color.g.to_bits(),
+                clear_color.b.to_bits(),
+                clear_color.a.to_bits(),
+                self.atlas.content_generation(),
+            ]),
+        );
+        if let Some(gamma) = &self.last_gamma_params {
+            hash = mix_bytes(hash, bytemuck::bytes_of(gamma));
+        }
+        let mut hashes = Vec::with_capacity(batches.len().min(limit));
+        let mut covered_up_to = Vec::with_capacity(batches.len().min(limit));
+        let mut pixels = 0.0;
+        for batch in batches.iter().take(limit) {
+            // What the batch draws, as bytes, with its kind and atlas texture
+            // (kind 1 to 7), and the pixels it covers.
+            // SAFETY: primitives are `repr(C)` plain data, uploaded as bytes too.
+            let (bytes, tag, drawn) = unsafe {
+                match batch {
+                    PrimitiveBatch::Quads(range) => {
+                        let items = &scene.quads[range.clone()];
+                        let drawn =
+                            covered(items, |q| area(q.bounds.intersect(&q.content_mask.bounds)));
+                        (Self::instance_bytes(items), [1, 0], drawn)
+                    }
+                    PrimitiveBatch::Shadows(range) => {
+                        let items = &scene.shadows[range.clone()];
+                        let drawn =
+                            covered(items, |s| area(s.bounds.intersect(&s.content_mask.bounds)));
+                        (Self::instance_bytes(items), [2, 0], drawn)
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        let items = &scene.underlines[range.clone()];
+                        let drawn =
+                            covered(items, |u| area(u.bounds.intersect(&u.content_mask.bounds)));
+                        (Self::instance_bytes(items), [3, 0], drawn)
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        let items = &scene.monochrome_sprites[range.clone()];
+                        let drawn =
+                            covered(items, |s| area(s.bounds.intersect(&s.content_mask.bounds)));
+                        (Self::instance_bytes(items), [4, texture_id.index], drawn)
+                    }
+                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        let items = &scene.subpixel_sprites[range.clone()];
+                        let drawn =
+                            covered(items, |s| area(s.bounds.intersect(&s.content_mask.bounds)));
+                        (Self::instance_bytes(items), [5, texture_id.index], drawn)
+                    }
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        let items = &scene.polychrome_sprites[range.clone()];
+                        let drawn =
+                            covered(items, |s| area(s.bounds.intersect(&s.content_mask.bounds)));
+                        (Self::instance_bytes(items), [6, texture_id.index], drawn)
+                    }
+                    PrimitiveBatch::BackdropBlurs(range) => {
+                        let items = &scene.backdrop_blurs[range.clone()];
+                        let drawn =
+                            covered(items, |b| area(b.bounds.intersect(&b.content_mask.bounds)));
+                        (Self::instance_bytes(items), [7, 0], drawn)
+                    }
+                    // Paths keep their vertices elsewhere, and surfaces and
+                    // native views are drawn by others: what follows is not
+                    // known to be alike.
+                    PrimitiveBatch::Paths(_)
+                    | PrimitiveBatch::Surfaces(_)
+                    | PrimitiveBatch::NativeViews(_) => break,
+                }
+            };
+            hash = mix_bytes(hash, bytemuck::cast_slice(&tag));
+            hash = mix_bytes(hash, bytes);
+            pixels += drawn;
+            hashes.push(hash);
+            covered_up_to.push(pixels);
+        }
+
+        let ages: Vec<u32> = hashes
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| {
+                if self.prefix_hashes.get(index) == Some(hash) {
+                    self.prefix_ages.get(index).map_or(1, |age| age + 1)
+                } else {
+                    0
+                }
             })
+            .collect();
+        self.prefix_hashes = hashes;
+        self.prefix_ages = ages;
+
+        let format = frame.format();
+        let valid = self.frame_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.texture.size() == frame.size()
+                && snapshot.texture.format() == format
+                && self.prefix_hashes.get(snapshot.batches - 1) == Some(&snapshot.key)
+        });
+        if !valid {
+            self.frame_snapshot = None;
+        }
+        let reuse = self
+            .frame_snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.batches);
+
+        // The longest prefix that stayed the same long enough, never the
+        // whole frame: the pass that follows the copy draws the rest.
+        let min_age = if reuse > 0 {
+            SNAPSHOT_GROW_AFTER_FRAMES
+        } else {
+            1
+        };
+        let end = self
+            .prefix_ages
+            .iter()
+            .take_while(|age| **age >= min_age)
+            .count()
+            .min(batches.len().saturating_sub(1));
+        let worth = |batches: usize| {
+            batches > 0 && covered_up_to[batches - 1] >= SNAPSHOT_MIN_COVERAGE * width * height
+        };
+        let take = (end > reuse && worth(end)).then_some(end);
+        if let Some(end) = take {
+            let texture = match self.frame_snapshot.take() {
+                Some(snapshot) => snapshot.texture,
+                None => self
+                    .resources
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("frame_snapshot"),
+                        size: frame.size(),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: copyable,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    }),
+            };
+            self.frame_snapshot = Some(FrameSnapshot {
+                texture,
+                batches: end,
+                key: self.prefix_hashes[end - 1],
+            });
+        }
+        SnapshotPlan { reuse, take }
     }
 
     fn record_frame(
@@ -1783,6 +2021,19 @@ impl WgpuRendererCore {
                 .get_or_insert_with(|| BackdropBlurs::new(&resources.device, format, use_compute))
                 .begin_frame(&resources.device, scene.backdrop_blurs.len());
         }
+        // A scoped overlay draws what follows its blur elsewhere and copies
+        // it back at the end: the snapshot stops before it.
+        let snapshot_plan = self.plan_snapshot(
+            scene,
+            &batches,
+            readable,
+            effective_clear_color,
+            scoped_overlay.map_or(batches.len(), |(batch_index, _, _)| batch_index),
+        );
+        let snapshot_texture = self
+            .frame_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.texture.clone());
         let use_shadow_cache = !self.uses_texture_instance_data && !scene.shadows.is_empty();
         if use_shadow_cache {
             let resources = &mut self.resources;
@@ -1834,6 +2085,15 @@ impl WgpuRendererCore {
                 });
         let mut overlay_copy_back: Option<(&wgpu::Texture, u32, u32)> = None;
 
+        if snapshot_plan.reuse > 0
+            && let (Some(frame), Some(snapshot)) = (readable, &snapshot_texture)
+        {
+            encoder.copy_texture_to_texture(
+                snapshot.as_image_copy(),
+                frame.as_image_copy(),
+                frame.size(),
+            );
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -1844,7 +2104,12 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(effective_clear_color),
+                        // The snapshot holds what the first batches drew.
+                        load: if snapshot_plan.reuse > 0 {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(effective_clear_color)
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1890,6 +2155,26 @@ impl WgpuRendererCore {
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             for (batch_index, batch) in batches.into_iter().enumerate() {
+                if snapshot_plan.take == Some(batch_index)
+                    && let (Some(frame), Some(snapshot)) = (readable, &snapshot_texture)
+                {
+                    drop(pass);
+                    encoder.copy_texture_to_texture(
+                        frame.as_image_copy(),
+                        snapshot.as_image_copy(),
+                        frame.size(),
+                    );
+                    pass = continue_main_pass(&mut encoder, frame_view, None);
+                    pass.set_bind_group(0, &globals_bind_group, &[]);
+                    pass.set_bind_group(1, &instances_bind_group, &[]);
+                    depth_range = None;
+                }
+                if batch_index < snapshot_plan.reuse {
+                    if let PrimitiveBatch::Quads(range) = &batch {
+                        quad_cursor += range.len() as u32;
+                    }
+                    continue;
+                }
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
                 // Without an opaque prepass, there is no depth attachment so the default viewport

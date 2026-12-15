@@ -76,6 +76,9 @@ struct WgpuAtlasTextures {
     next_texture_generation: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
+    /// Moves whenever a tile's pixels may now be another's: a tile removed
+    /// (its space can be reused) or the atlas cleared.
+    content_generation: u64,
     #[cfg(not(target_family = "wasm"))]
     reclaim_poll: Arc<Mutex<ReclaimPollState>>,
 }
@@ -103,6 +106,7 @@ impl WgpuAtlas {
             next_texture_generation: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
+            content_generation: 0,
             #[cfg(not(target_family = "wasm"))]
             reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
         });
@@ -122,6 +126,12 @@ impl WgpuAtlas {
     }
 
     pub fn before_frame(&self) {}
+
+    /// Changes whenever a tile already drawn from may show other pixels, so
+    /// a frame drawn from the atlas earlier may no longer match.
+    pub fn content_generation(&self) -> u64 {
+        self.state.lock().backend.content_generation
+    }
 
     pub fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
@@ -247,6 +257,7 @@ impl WgpuAtlas {
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
         self.state.lock().clear(|textures| {
+            textures.content_generation = textures.content_generation.wrapping_add(1);
             textures.dropped_textures |=
                 textures.storage.has_live_textures() || !textures.recycled.is_empty();
             textures.storage = WgpuAtlasStorage::default();
@@ -258,6 +269,7 @@ impl WgpuAtlas {
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
         self.state.lock().clear(|textures| {
+            textures.content_generation = textures.content_generation.wrapping_add(1);
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
@@ -359,6 +371,7 @@ impl AtlasBackend for WgpuAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.content_generation = self.content_generation.wrapping_add(1);
         let id = tile.texture_id;
         let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
