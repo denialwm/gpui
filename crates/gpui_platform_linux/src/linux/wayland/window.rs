@@ -34,14 +34,17 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{
-    denial_insets::{DenialKeyboardInsetV1, denial_keyboard_inset_v1},
+    denial_insets::{
+        DenialKeyboardInsetV1, DenialSystemInsetsV1, denial_keyboard_inset_v1,
+        denial_system_insets_v1,
+    },
     display::WaylandDisplay,
     serial::SerialKind,
 };
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, KeyboardInset, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    FrameRequestSource, GpuSpecs, KeyboardInset, Modifiers, SystemInsets, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
@@ -67,6 +70,7 @@ pub(crate) struct Callbacks {
     appearance_changed: Option<Box<dyn FnMut()>>,
     button_layout_changed: Option<Box<dyn FnMut()>>,
     keyboard_inset_changed: Option<Box<dyn FnMut()>>,
+    system_insets_changed: Option<Box<dyn FnMut()>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +163,11 @@ pub struct WaylandWindowState {
     client_inset: Option<Pixels>,
     keyboard_inset_object: Option<DenialKeyboardInsetV1>,
     keyboard_inset: KeyboardInset,
+    system_insets_object: Option<DenialSystemInsetsV1>,
+    system_insets: SystemInsets,
+    /// Whether a frame was drawn: the surface has a buffer, and Denial no
+    /// longer takes a self-managed declaration for it.
+    drawn: bool,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
@@ -683,6 +692,9 @@ impl WaylandWindowState {
             client_inset: None,
             keyboard_inset_object: None,
             keyboard_inset: KeyboardInset::default(),
+            system_insets_object: None,
+            system_insets: SystemInsets::default(),
+            drawn: false,
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
         })
@@ -845,6 +857,9 @@ impl Drop for WaylandWindow {
 
         if let Some(keyboard_inset) = &state.keyboard_inset_object {
             keyboard_inset.destroy();
+        }
+        if let Some(system_insets) = &state.system_insets_object {
+            system_insets.destroy();
         }
 
         // Destroy background effects, this has no dependencies.
@@ -1284,6 +1299,26 @@ impl WaylandWindowStatePtr {
             }
             update_window(self.state.borrow_mut());
             self.request_redraw();
+        }
+    }
+
+    pub fn handle_system_insets_event(&self, event: denial_system_insets_v1::Event) {
+        let denial_system_insets_v1::Event::Insets { top, bottom } = event;
+        let insets = SystemInsets {
+            top: px(top as f32),
+            bottom: px(bottom as f32),
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            if state.system_insets == insets {
+                return;
+            }
+            state.system_insets = insets;
+        }
+        let callback = self.callbacks.borrow_mut().system_insets_changed.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().system_insets_changed = Some(fun);
         }
     }
 
@@ -2172,9 +2207,38 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().keyboard_inset_changed = Some(callback);
     }
 
+    fn handle_system_insets(&self) -> bool {
+        let mut state = self.borrow_mut();
+        if state.system_insets_object.is_none() {
+            // Denial refuses the declaration once the surface has a buffer.
+            let Some(manager) = state
+                .globals
+                .insets_manager
+                .as_ref()
+                .filter(|manager| manager.version() >= 3 && !state.drawn)
+            else {
+                return false;
+            };
+            manager.set_self_managed(&state.surface);
+            let object =
+                manager.get_system_insets(&state.surface, &state.globals.qh, state.surface.id());
+            state.system_insets_object = Some(object);
+        }
+        true
+    }
+
+    fn system_insets(&self) -> SystemInsets {
+        self.borrow().system_insets
+    }
+
+    fn on_system_insets_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().system_insets_changed = Some(callback);
+    }
+
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        state.drawn = true;
         let Some(renderer) = &mut state.renderer else {
             return;
         };

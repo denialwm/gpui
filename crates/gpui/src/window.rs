@@ -1587,6 +1587,7 @@ pub struct Window {
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) keyboard_inset_observers: SingleSubscriberSet<AnyObserver>,
+    pub(crate) system_insets_observers: SingleSubscriberSet<AnyObserver>,
     active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
@@ -2609,6 +2610,14 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_system_insets_changed(Box::new({
+            let mut cx = cx.to_async();
+            move || {
+                handle
+                    .update(&mut cx, |_, window, cx| window.system_insets_changed(cx))
+                    .log_err();
+            }
+        }));
         platform_window.on_active_status_change(Box::new({
             let mut cx = cx.to_async();
             move |active| {
@@ -2871,6 +2880,7 @@ impl Window {
             appearance_observers: SingleSubscriberSet::new(),
             button_layout_observers: SingleSubscriberSet::new(),
             keyboard_inset_observers: SingleSubscriberSet::new(),
+            system_insets_observers: SingleSubscriberSet::new(),
             active,
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
@@ -3763,6 +3773,35 @@ impl Window {
             height: inset.height / self.zoom,
             ..inset
         }
+    }
+
+    /// Lays this window out under the system's own bars: on a phone it then
+    /// reaches the top of the screen, under the status bar, and the bars'
+    /// heights come through [`Window::system_insets`] and
+    /// [`Context::observe_system_insets`] so content can stay clear of them
+    /// or scroll under them. Call it before the window's first frame, from
+    /// the closure that builds its root view: afterwards it returns `false`,
+    /// as it does where the platform has no such bars, and the window stays
+    /// as it was.
+    pub fn handle_system_insets(&self) -> bool {
+        self.platform_window.handle_system_insets()
+    }
+
+    /// How much of this window's top and bottom the system's bars cover,
+    /// once [`Window::handle_system_insets`] succeeded.
+    pub fn system_insets(&self) -> crate::SystemInsets {
+        let insets = self.platform_window.system_insets();
+        crate::SystemInsets {
+            top: insets.top / self.zoom,
+            bottom: insets.bottom / self.zoom,
+        }
+    }
+
+    fn system_insets_changed(&mut self, cx: &mut App) {
+        self.refresh();
+        self.system_insets_observers
+            .clone()
+            .retain(|callback| callback(self, cx));
     }
 
     fn keyboard_inset_changed(&mut self, cx: &mut App) {

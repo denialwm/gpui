@@ -1,4 +1,5 @@
 //! Denial's insets protocol, for the on-screen keyboard's height over a window
+//! and for laying a window out under the shell's bars
 //! (https://github.com/denialwm/denial, compositor/protocol/denial-insets-v1.xml).
 
 #[allow(
@@ -27,4 +28,5 @@ mod protocol {
 pub(crate) use protocol::{
     denial_insets_manager_v1::DenialInsetsManagerV1,
     denial_keyboard_inset_v1::{self, DenialKeyboardInsetV1},
+    denial_system_insets_v1::{self, DenialSystemInsetsV1},
 };

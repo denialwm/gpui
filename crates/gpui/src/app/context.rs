@@ -483,6 +483,22 @@ impl<'a, T: 'static> Context<'a, T> {
             }))
     }
 
+    /// Registers a callback invoked when the system bars' heights over the
+    /// window change. See [`Window::handle_system_insets`].
+    pub fn observe_system_insets(
+        &self,
+        window: &mut Window,
+        mut callback: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        let view = self.weak_entity();
+        window
+            .system_insets_observers
+            .insert(Box::new(move |window, cx| {
+                view.update(cx, |view, cx| callback(view, window, cx))
+                    .is_ok()
+            }))
+    }
+
     /// Registers a callback to be invoked when the window button layout changes.
     pub fn observe_button_layout_changed(
         &self,

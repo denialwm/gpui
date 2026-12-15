@@ -1429,6 +1429,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         KeyboardInset::default()
     }
     fn on_keyboard_inset_changed(&self, _callback: Box<dyn FnMut()>) {}
+    /// See [`Window::handle_system_insets`]. Platforms without system bars
+    /// over windows return `false` and leave the window as it was.
+    fn handle_system_insets(&self) -> bool {
+        false
+    }
+    fn system_insets(&self) -> SystemInsets {
+        SystemInsets::default()
+    }
+    fn on_system_insets_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
@@ -3169,6 +3178,16 @@ pub struct KeyboardInset {
     /// How long the system's keyboard motion toward `height` lasts. Animating
     /// the layout over it keeps the window in step with the keyboard.
     pub duration: Duration,
+}
+
+/// How much of a window's top and bottom the system's own bars cover, see
+/// [`Window::handle_system_insets`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct SystemInsets {
+    /// The status bar's height over the top of the window.
+    pub top: Pixels,
+    /// The home indicator's and its gesture area's height over the bottom.
+    pub bottom: Pixels,
 }
 
 /// The appearance of the background of the window itself, when there is
