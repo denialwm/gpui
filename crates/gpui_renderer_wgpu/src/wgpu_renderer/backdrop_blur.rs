@@ -278,6 +278,8 @@ struct ComputeResources {
     down_layout: wgpu::BindGroupLayout,
     gauss_layout: wgpu::BindGroupLayout,
     down_pipeline: wgpu::ComputePipeline,
+    /// The 16x16 downsample, which a workgroup makes 4x4 outputs of.
+    down16_pipeline: wgpu::ComputePipeline,
     gauss_pipeline: wgpu::ComputePipeline,
     down_buf: wgpu::Buffer,
     down_buf_generation: u64,
@@ -391,6 +393,14 @@ impl ComputeResources {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+        let down16_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("backdrop_blur_compute_down16"),
+            layout: Some(&down_pl),
+            module: down_modules.get("cs_down16"),
+            entry_point: Some("cs_down16"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
         let gauss_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("backdrop_blur_compute_gauss"),
             layout: Some(&gauss_pl),
@@ -404,6 +414,7 @@ impl ComputeResources {
             down_layout,
             gauss_layout,
             down_pipeline,
+            down16_pipeline,
             gauss_pipeline,
             down_buf,
             down_buf_generation: 0,
@@ -815,6 +826,8 @@ impl BackdropBlurs {
         slots.resize_with(slots.len().max(blurs.len()), Slot::default);
 
         struct ComputeJob {
+            /// How many frame texels one output averages across.
+            factor: u32,
             slot_index: usize,
             out_w: u32,
             out_h: u32,
@@ -903,8 +916,12 @@ impl BackdropBlurs {
             };
 
             let mut size = ((right - left) as u32, (bottom - top) as u32);
-            let mut source_bg =
-                get_frame_bg(&mut frame_bind_group, &self.layout, &self.uniforms, &self.sampler);
+            let mut source_bg = get_frame_bg(
+                &mut frame_bind_group,
+                &self.layout,
+                &self.uniforms,
+                &self.sampler,
+            );
             let mut src_origin = [left, top];
             let mut src_min_texel = [0.5f32, 0.5f32];
             let mut src_max_texel = [frame_size[0] - 0.5, frame_size[1] - 0.5];
@@ -1153,6 +1170,7 @@ impl BackdropBlurs {
                     offset: comp_offset,
                 });
                 jobs.push(ComputeJob {
+                    factor: shrink,
                     slot_index,
                     out_w,
                     out_h,
@@ -1168,11 +1186,23 @@ impl BackdropBlurs {
                     label: Some("backdrop_blur_compute_down"),
                     timestamp_writes: None,
                 });
-                cpass.set_pipeline(&compute.down_pipeline);
+                let mut set_factor = None;
                 for job in &jobs {
                     let _ = (job.slot_index, job.blurred_index);
+                    if set_factor != Some(job.factor) {
+                        cpass.set_pipeline(if job.factor == 16 {
+                            &compute.down16_pipeline
+                        } else {
+                            &compute.down_pipeline
+                        });
+                        set_factor = Some(job.factor);
+                    }
                     cpass.set_bind_group(0, &down_bind_group, &[job.down_offset]);
-                    cpass.dispatch_workgroups(job.out_w.div_ceil(8), job.out_h.div_ceil(8), 1);
+                    if job.factor == 16 {
+                        cpass.dispatch_workgroups(job.out_w.div_ceil(4), job.out_h.div_ceil(4), 1);
+                    } else {
+                        cpass.dispatch_workgroups(job.out_w.div_ceil(8), job.out_h.div_ceil(8), 1);
+                    }
                 }
             }
             {
