@@ -1611,6 +1611,8 @@ pub struct Window {
     long_press_capture: Option<EntityId>,
     /// The scroll region whose content is being prepainted.
     pub(crate) recording_region: Option<usize>,
+    /// The scroll region whose content is being painted.
+    pub(crate) painting_region: Option<usize>,
     /// Whether a scroll asked for the rendered frame to be shown moved.
     pub(crate) scroll_replay_pending: bool,
     /// Whether the rendered frame is shown moved since it was drawn.
@@ -2889,6 +2891,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             recording_region: None,
+            painting_region: None,
             scroll_replay_pending: false,
             scroll_replayed: false,
             scroll_replayed_at: Instant::now(),

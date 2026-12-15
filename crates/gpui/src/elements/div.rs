@@ -1960,10 +1960,12 @@ impl Div {
         self
     }
 
-    /// Lets a scroll that moves only this culling scroll view show the last
-    /// frame with the content moved, instead of the view rendering again,
-    /// for as long as what it painted around the view covers it; see
-    /// `crate::scroll_replay`. It paints more around the view for that.
+    /// Lets a scroll that moves only this scroll view show the last frame
+    /// with the content moved, instead of the view rendering again; see
+    /// `crate::scroll_replay`. A view that culls paints a band around
+    /// itself for that and replays while the band covers it; one that does
+    /// not paints all of its content, so keep it to short content, such as
+    /// a row that scrolls sideways. One inside another moves with it.
     ///
     /// `moved` is told each offset a scroll moves the view to, and says
     /// whether the view has to render after all: it does when anything it
@@ -2298,21 +2300,18 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
-        // A replaying scroll view's band, and its offset.
-        let replay = match (
-            request_layout
+        // A replaying scroll view's offset, and its band when it culls; one
+        // that does not, inside one that does, keeps all its children, as
+        // culling leaves out only what is above or below that one.
+        let replay = self.interactivity.extra().and_then(|e| {
+            let offset = e.scroll_replay.as_ref().and(e.scroll_offset.clone())?;
+            let band = request_layout
                 .cull
                 .as_ref()
-                .and_then(|cull| cull.view.as_ref()),
-            self.interactivity.extra().and_then(|e| {
-                e.scroll_replay
-                    .as_ref()
-                    .and(e.scroll_offset.as_ref())
-            }),
-        ) {
-            (Some(view), Some(offset)) => Some((view.borrow().band(bounds), offset.clone())),
-            _ => None,
-        };
+                .and_then(|cull| cull.view.as_ref())
+                .map(|view| view.borrow().band(bounds));
+            Some((band, offset))
+        });
         let replay_offset = self
             .interactivity
             .extra()
@@ -2360,7 +2359,7 @@ impl Element for Div {
                                 Some((band, offset)) => window.prepaint_scroll_region(
                                     &offset,
                                     scroll_offset,
-                                    Some(band),
+                                    band,
                                     prepaint,
                                 ),
                                 None => match replay_offset {
@@ -2390,14 +2389,20 @@ impl Element for Div {
                                     }
                                 }
                             };
-                            match replay_offset {
-                                Some(offset_cell) => window.prepaint_scroll_region(
+                            match (replay, replay_offset) {
+                                (Some((_, offset)), _) => window.prepaint_scroll_region(
+                                    &offset,
+                                    scroll_offset,
+                                    None,
+                                    prepaint,
+                                ),
+                                (None, Some(offset_cell)) => window.prepaint_scroll_region(
                                     &offset_cell,
                                     extra_offset,
                                     None,
                                     prepaint,
                                 ),
-                                None => prepaint(window),
+                                (None, None) => prepaint(window),
                             }
                         }
                     });
@@ -2432,7 +2437,6 @@ impl Element for Div {
             e.scroll_replay
                 .as_ref()
                 .and(e.scroll_offset.clone())
-                .filter(|_| cull.is_some_and(|cull| cull.view.is_some()))
                 .or_else(|| e.replay_offset.clone())
         });
 
@@ -7014,6 +7018,172 @@ mod tests {
         assert!(renders.get() > before + 2);
         let row = ((140. - 40. + offset) / 50.) as usize;
         assert_eq!(*clicked.borrow(), vec![row]);
+    }
+
+    struct ReplayedShelves {
+        rows: ScrollHandle,
+        shelves: Vec<ScrollHandle>,
+        renders: Rc<Cell<usize>>,
+        clicked: Rc<RefCell<Vec<(usize, usize)>>>,
+    }
+
+    impl Render for ReplayedShelves {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div().size_full().child(
+                div()
+                    .cull_offscreen()
+                    .replay_scroll(|_, _, _| false)
+                    .id("rows")
+                    .mt(px(40.))
+                    .h(px(500.))
+                    .w(px(200.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.rows)
+                    .children(self.shelves.iter().enumerate().map(|(row, shelf)| {
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .h(px(100.))
+                            .p(px(10.))
+                            .bg(crate::red())
+                            .child(
+                                div()
+                                    .replay_scroll(|_, _, _| false)
+                                    .id(("shelf", row))
+                                    .size_full()
+                                    .flex()
+                                    .overflow_x_scroll()
+                                    .restrict_scroll_to_axis()
+                                    .track_scroll(shelf)
+                                    .children((0..8usize).map(|tile| {
+                                        let clicked = self.clicked.clone();
+                                        div()
+                                            .id(tile)
+                                            .flex_none()
+                                            .w(px(60.))
+                                            .h_full()
+                                            .p(px(4.))
+                                            .on_click(move |_, _, _| {
+                                                clicked.borrow_mut().push((row, tile))
+                                            })
+                                            .child(
+                                                div().size_full().rounded(px(4.)).bg(crate::blue()),
+                                            )
+                                    })),
+                            )
+                    })),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_replayed_row_scrolls_sideways_inside_a_replayed_list(cx: &mut TestAppContext) {
+        let rows = ScrollHandle::new();
+        let shelves: Vec<ScrollHandle> = (0..30).map(|_| ScrollHandle::new()).collect();
+        let renders = Rc::new(Cell::new(0));
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let rows = rows.clone();
+                let shelves = shelves.clone();
+                let renders = renders.clone();
+                let clicked = clicked.clone();
+                move |_, _| ReplayedShelves {
+                    rows,
+                    shelves,
+                    renders,
+                    clicked,
+                }
+            })
+            .into();
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        let scroll = |cx: &mut TestAppContext, by: Point<Pixels>| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position: point(px(50.), px(300.)),
+                        delta: crate::ScrollDelta::Pixels(by),
+                        touch_phase: crate::TouchPhase::Started,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        };
+        let redrawn = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                let replayed = shown_frame(window);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                (replayed, shown_frame(window))
+            })
+            .unwrap()
+        };
+        draw(cx);
+        draw(cx);
+
+        // The row under y = 300 scrolls sideways alone, shown moved.
+        let before = renders.get();
+        scroll(cx, point(px(-70.), px(0.)));
+        assert_eq!(renders.get(), before);
+        assert_eq!(rows.offset(), point(px(0.), px(0.)));
+        assert_eq!(shelves[2].offset().x, px(-70.));
+        let (replayed, drawn) = redrawn(cx);
+        assert_eq!(replayed, drawn);
+
+        // Then the list scrolls, the row keeping its own offset.
+        let before = renders.get();
+        scroll(cx, point(px(-50.), px(0.)));
+        scroll(cx, point(px(0.), px(-120.)));
+        assert_eq!(renders.get(), before);
+        assert_eq!(rows.offset().y, px(-120.));
+        assert_eq!(shelves[2].offset().x, px(-120.));
+        let (replayed, drawn) = redrawn(cx);
+        assert_eq!(replayed, drawn);
+
+        // Another row, now under the finger, scrolls sideways on a frame
+        // shown moved, and a click there goes to the tile shown.
+        scroll(cx, point(px(0.), px(-35.)));
+        let before = renders.get();
+        scroll(cx, point(px(-100.), px(0.)));
+        assert_eq!(renders.get(), before);
+        let row = ((300. - 40. + 155.) / 100.) as usize;
+        assert_eq!(shelves[row].offset().x, px(-100.));
+        cx.update_window(window, |_, window, cx| {
+            let position = point(px(50.), px(300.));
+            for event in [
+                crate::MouseDownEvent {
+                    button: crate::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                crate::MouseUpEvent {
+                    button: crate::MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+            ] {
+                window.dispatch_event(event, cx);
+            }
+        })
+        .unwrap();
+        // x = 50 in the row's content, 10 px padding, moved 100 px.
+        let tile = ((50. - 10. + 100.) / 60.) as usize;
+        assert_eq!(*clicked.borrow(), vec![(row, tile)]);
     }
 
     #[gpui::test]
