@@ -2704,18 +2704,28 @@ impl WgpuRendererCore {
                 }
                 PrimitiveBatch::MonochromeSprites { range, .. } => {
                     for sprite in &scene.monochrome_sprites[range.clone()] {
-                        if sprite.transformation != gpui::TransformationMatrix::unit() {
+                        let bounds = sprite.transformation.transform_bounds(sprite.bounds);
+                        if !bounds.origin.x.0.is_finite()
+                            || !bounds.origin.y.0.is_finite()
+                            || !bounds.size.width.0.is_finite()
+                            || !bounds.size.height.0.is_finite()
+                        {
                             return None;
                         }
-                        include(sprite.bounds.intersect(&sprite.content_mask.bounds));
+                        include(bounds.intersect(&sprite.content_mask.bounds));
                     }
                 }
                 PrimitiveBatch::SubpixelSprites { range, .. } => {
                     for sprite in &scene.subpixel_sprites[range.clone()] {
-                        if sprite.transformation != gpui::TransformationMatrix::unit() {
+                        let bounds = sprite.transformation.transform_bounds(sprite.bounds);
+                        if !bounds.origin.x.0.is_finite()
+                            || !bounds.origin.y.0.is_finite()
+                            || !bounds.size.width.0.is_finite()
+                            || !bounds.size.height.0.is_finite()
+                        {
                             return None;
                         }
-                        include(sprite.bounds.intersect(&sprite.content_mask.bounds));
+                        include(bounds.intersect(&sprite.content_mask.bounds));
                     }
                 }
                 PrimitiveBatch::PolychromeSprites { range, .. } => {
@@ -5248,6 +5258,99 @@ mod tests {
                 texture: Bgra8UnormSrgb,
                 view: Bgra8UnormSrgb,
             })
+        );
+    }
+
+    #[test]
+    fn scoped_overlay_region_includes_transformed_sprites() {
+        use gpui::{
+            AtlasTextureId, AtlasTextureKind, AtlasTile, BackdropBlur, MonochromeSprite, Point,
+            ScaledPixels, SpriteAnimationId, TileId, TransformationMatrix, radians,
+        };
+        use std::f32::consts::FRAC_PI_2;
+
+        let mut scene = Scene::default();
+        let frame_size = Size {
+            width: DevicePixels(1200),
+            height: DevicePixels(2700),
+        };
+        let top_mask = ContentMask {
+            bounds: Bounds {
+                origin: Point::new(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size: Size {
+                    width: ScaledPixels(1200.0),
+                    height: ScaledPixels(140.0),
+                },
+            },
+        };
+        scene.backdrop_blurs.push(BackdropBlur {
+            order: 10,
+            bounds: Bounds {
+                origin: Point::new(ScaledPixels(16.0), ScaledPixels(16.0)),
+                size: Size {
+                    width: ScaledPixels(1168.0),
+                    height: ScaledPixels(100.0),
+                },
+            },
+            content_mask: top_mask.clone(),
+            corner_radii: Default::default(),
+            blur_radius: ScaledPixels(24.0),
+            opacity: 1.0,
+        });
+
+        let texture_id = AtlasTextureId {
+            index: 0,
+            kind: AtlasTextureKind::Monochrome,
+        };
+        let sprite_bounds = Bounds {
+            origin: Point::new(ScaledPixels(1080.0), ScaledPixels(40.0)),
+            size: Size {
+                width: ScaledPixels(48.0),
+                height: ScaledPixels(48.0),
+            },
+        };
+        let center = sprite_bounds.center();
+        let transform = TransformationMatrix::unit()
+            .translate(center)
+            .rotate(radians(FRAC_PI_2))
+            .translate(Point::new(
+                ScaledPixels(-center.x.0),
+                ScaledPixels(-center.y.0),
+            ));
+        scene.monochrome_sprites.push(MonochromeSprite {
+            order: 11,
+            animation: SpriteAnimationId::NONE,
+            bounds: sprite_bounds,
+            content_mask: top_mask,
+            color: Hsla::white(),
+            tile: AtlasTile {
+                texture_id,
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            transformation: transform,
+        });
+
+        let batches = vec![
+            PrimitiveBatch::BackdropBlurs(0..1),
+            PrimitiveBatch::MonochromeSprites {
+                texture_id,
+                range: 0..1,
+            },
+        ];
+
+        let region = WgpuRendererCore::scoped_overlay_region(&scene, &batches, frame_size);
+        assert_eq!(region, Some((0, 1200, 128)));
+
+        // A transformed sprite translated into the bottom half of the frame
+        // must widen the overlay region past the 1/3 area threshold and bail out.
+        scene.monochrome_sprites[0].content_mask.bounds.size.height = ScaledPixels(2700.0);
+        scene.monochrome_sprites[0].transformation =
+            TransformationMatrix::unit().translate(Point::new(ScaledPixels(0.0), ScaledPixels(1500.0)));
+        assert_eq!(
+            WgpuRendererCore::scoped_overlay_region(&scene, &batches, frame_size),
+            None
         );
     }
 }

@@ -2160,14 +2160,14 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                     Some(surface.clone()),
                 );
                 let touch_id = TouchId(id as u64);
-                // Only `Down` carries the touched surface; remember it so the
-                // follow-up Motion/Up events for this id can be routed to the
-                // window under that finger.
-                state.touch_surfaces.insert(touch_id.0, surface.id());
-
                 let position = point(px(x as f32), px(y as f32));
-                state.touch_positions.insert(touch_id.0, position);
                 if let Some(window) = get_window(&mut state, &surface.id()) {
+                    // Only `Down` carries the touched surface; remember it so the
+                    // follow-up Motion/Up events for this id can be routed to the
+                    // window under that finger. Ignore surfaces that do not belong
+                    // to any GPUI window (such as embedded child subsurfaces).
+                    state.touch_surfaces.insert(touch_id.0, surface.id());
+                    state.touch_positions.insert(touch_id.0, position);
                     let input = PlatformInput::Touch(TouchEvent {
                         id: touch_id,
                         phase: TouchPhase::Started,
@@ -2182,10 +2182,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
                 let touch_id = TouchId(id as u64);
-                let position = point(px(x as f32), px(y as f32));
-                state.touch_positions.insert(touch_id.0, position);
-
                 if let Some(surface_id) = state.touch_surfaces.get(&touch_id.0).cloned() {
+                    let position = point(px(x as f32), px(y as f32));
+                    state.touch_positions.insert(touch_id.0, position);
                     if let Some(window) = get_window(&mut state, &surface_id) {
                         let input = PlatformInput::Touch(TouchEvent {
                             id: touch_id,
