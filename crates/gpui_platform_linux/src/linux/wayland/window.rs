@@ -2438,6 +2438,21 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    /// text-input-v3 has no request for the on-screen keyboard. Saying again
+    /// what the focused text region holds tells the compositor that the region
+    /// answered the user's tap, which is when it may show one. A region that is
+    /// only now gaining focus says so by enabling input.
+    fn show_soft_keyboard(&self) {
+        let state = self.borrow();
+        if !state.active {
+            return;
+        }
+        let configuration = state.text_input_configuration.clone();
+        let client = state.client.clone();
+        drop(state);
+        client.update_ime_content_type(&configuration);
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.borrow().renderer.as_ref()?.gpu_specs()
     }
