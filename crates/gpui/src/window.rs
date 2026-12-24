@@ -529,6 +529,7 @@ pub(crate) struct ElementMouseListener<
 > {
     hitbox: Option<Hitbox>,
     is_touch_drag: bool,
+    is_pinch: bool,
     callback: F,
 }
 
@@ -539,6 +540,7 @@ impl ElementMouseListener {
         Box::new(ElementMouseListener {
             hitbox: None,
             is_touch_drag: TypeId::of::<E>() == TypeId::of::<crate::TouchDragEvent>(),
+            is_pinch: TypeId::of::<E>() == TypeId::of::<crate::PinchEvent>(),
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &Hitbox,
@@ -3587,8 +3589,10 @@ impl Window {
     /// something of the application's own, which may leave the window. Other
     /// applications see only `mime_type` and get no data.
     ///
-    /// Until it ends the pointer's moves over this window arrive as moves with
-    /// the left button held, and a release over it as a mouse up. It ends with
+    /// Until it ends the pointer's moves over a window of this application
+    /// arrive there as moves with the left button held,
+    /// [`FileDropEvent::Exited`](crate::FileDropEvent::Exited) as it leaves, and
+    /// a release as a mouse up. It ends with
     /// [`FileDropEvent::Ended`](crate::FileDropEvent::Ended) in this window,
     /// wherever it was released.
     ///
@@ -6700,6 +6704,9 @@ impl Window {
         if TypeId::of::<Event>() == TypeId::of::<crate::TouchDragEvent>() {
             self.rendered_frame.records.mark_touch_drag_listener();
         }
+        if TypeId::of::<Event>() == TypeId::of::<crate::PinchEvent>() {
+            self.rendered_frame.records.mark_pinch_listener();
+        }
         self.rendered_frame
             .records
             .current()
@@ -6721,6 +6728,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
         if listener.is_touch_drag {
             self.rendered_frame.records.mark_touch_drag_listener();
+        }
+        if listener.is_pinch {
+            self.rendered_frame.records.mark_pinch_listener();
         }
         listener.hitbox = Some(hitbox.clone());
         self.rendered_frame
@@ -7081,7 +7091,10 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
-        let recognized_gestures = self.touch_gestures.handle_event(&event);
+        let pinch_enabled = self.rendered_frame.records.has_pinch_listeners();
+        let recognized_gestures = self
+            .touch_gestures
+            .handle_event_with_pinch(&event, pinch_enabled);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
         {
@@ -7141,6 +7154,11 @@ impl Window {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
                 }
+            }
+            RecognizedTouchGesture::Pinch(pinch) => {
+                self.mouse_position = pinch.position;
+                cx.propagate();
+                self.dispatch_mouse_event(&pinch, cx);
             }
             RecognizedTouchGesture::LongPress(long_press) => {
                 self.mouse_position = if long_press.phase == crate::TouchPhase::Started {

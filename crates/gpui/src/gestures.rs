@@ -14,12 +14,15 @@ use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 
 use crate::{
-    Axis, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
-    point, px,
+    Axis, IsZero, LongPressEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PinchEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchDragEvent, TouchEvent, TouchId,
+    TouchPhase, point, px,
 };
 
 const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+/// Minimum finger separation in logical pixels used as a scale denominator so
+/// near-overlapping fingers never produce unstable zoom spikes.
+const MIN_PINCH_SPAN: f32 = 12.0;
 
 /// How long after a touch resolves (or a finger lifts) a subsequent second
 /// touch still counts as part of the same two-finger gesture. A second finger
@@ -57,6 +60,25 @@ fn beyond_slop(movement: Pixels, slop: Pixels) -> Pixels {
         px(beyond * movement.signum())
     } else {
         Pixels::ZERO
+    }
+}
+
+fn midpoint(a: Point<Pixels>, b: Point<Pixels>) -> Point<Pixels> {
+    point((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+}
+
+fn touch_distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    let dx = f32::from(b.x - a.x);
+    let dy = f32::from(b.y - a.y);
+    dx.hypot(dy)
+}
+
+fn pinch_event(position: Point<Pixels>, delta: f32, phase: TouchPhase) -> PinchEvent {
+    PinchEvent {
+        position,
+        delta,
+        modifiers: Modifiers::default(),
+        phase,
     }
 }
 
@@ -450,8 +472,8 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
 /// [`ClickEvent::Touch`](crate::ClickEvent), which keeps every existing
 /// mouse-driven behavior (click listeners, caret placement, double-tap
 /// selection) working before elements grow a direct tap-delivery path.
-/// Pinch recognition is not implemented yet, and additional touches are ignored
-/// while one is being recognized.
+/// When a window has pinch listeners, a second finger transitions into
+/// two-finger pinch recognition emitting [`PinchEvent`]s.
 pub(crate) struct TouchGestureRecognizer {
     tuning: GestureTuning,
     state: TouchGestureState,
@@ -477,6 +499,7 @@ pub(crate) enum RecognizedTouchGesture {
     },
     TouchDrag(TouchDragEvent),
     LongPress(LongPressEvent),
+    Pinch(PinchEvent),
 }
 
 enum TouchGestureState {
@@ -506,6 +529,20 @@ enum TouchGestureState {
     TouchDragging {
         touch: ActiveTouch,
         tap: bool,
+    },
+    /// Two fingers are down on a window with pinch listeners: movement emits
+    /// [`PinchEvent`]s centered on their midpoint.
+    Pinching {
+        first: (TouchId, Point<Pixels>),
+        second: (TouchId, Point<Pixels>),
+        last_span: f32,
+    },
+    /// One finger remained on screen after the other lifted from a pinch.
+    /// Kept silent until it lifts (avoiding stray taps or swipes), or
+    /// immediately resumes pinching if a second finger lands again.
+    PinchResidual {
+        id: TouchId,
+        position: Point<Pixels>,
     },
 }
 
@@ -572,17 +609,36 @@ impl TouchGestureRecognizer {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn handle_event(
         &mut self,
         event: &TouchEvent,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
-        self.handle_event_at(event, Instant::now())
+        self.handle_event_at_with_pinch(event, Instant::now(), false)
     }
 
+    pub(crate) fn handle_event_with_pinch(
+        &mut self,
+        event: &TouchEvent,
+        pinch_enabled: bool,
+    ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+        self.handle_event_at_with_pinch(event, Instant::now(), pinch_enabled)
+    }
+
+    #[cfg(test)]
     fn handle_event_at(
         &mut self,
         event: &TouchEvent,
         now: Instant,
+    ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+        self.handle_event_at_with_pinch(event, now, false)
+    }
+
+    fn handle_event_at_with_pinch(
+        &mut self,
+        event: &TouchEvent,
+        now: Instant,
+        pinch_enabled: bool,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
         // When the contact was sampled, for velocity estimation: the
         // platform's timestamp, clamped so a skewed clock cannot put a sample
@@ -605,6 +661,89 @@ impl TouchGestureRecognizer {
                 } else {
                     false
                 };
+                if pinch_enabled {
+                    let prev_state = mem::replace(&mut self.state, TouchGestureState::Idle);
+                    match prev_state {
+                        TouchGestureState::Pending { touch, .. } if touch.id != event.id => {
+                            let first = (touch.id, touch.last_position);
+                            let second = (event.id, event.position);
+                            let span = touch_distance(first.1, second.1).max(MIN_PINCH_SPAN);
+                            recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
+                                midpoint(first.1, second.1),
+                                0.0,
+                                TouchPhase::Started,
+                            )));
+                            self.state = TouchGestureState::Pinching {
+                                first,
+                                second,
+                                last_span: span,
+                            };
+                            return recognized;
+                        }
+                        TouchGestureState::Panning { touch, .. }
+                        | TouchGestureState::Caught(touch)
+                            if touch.id != event.id =>
+                        {
+                            recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
+                                touch.start_position,
+                                Point::default(),
+                                TouchPhase::Cancelled,
+                            )));
+                            let first = (touch.id, touch.last_position);
+                            let second = (event.id, event.position);
+                            let span = touch_distance(first.1, second.1).max(MIN_PINCH_SPAN);
+                            recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
+                                midpoint(first.1, second.1),
+                                0.0,
+                                TouchPhase::Started,
+                            )));
+                            self.state = TouchGestureState::Pinching {
+                                first,
+                                second,
+                                last_span: span,
+                            };
+                            return recognized;
+                        }
+                        TouchGestureState::TouchDragging { touch, .. } if touch.id != event.id => {
+                            recognized.push(RecognizedTouchGesture::TouchDrag(TouchDragEvent {
+                                phase: TouchPhase::Cancelled,
+                                start_position: touch.start_position,
+                                position: touch.last_position,
+                            }));
+                            let first = (touch.id, touch.last_position);
+                            let second = (event.id, event.position);
+                            let span = touch_distance(first.1, second.1).max(MIN_PINCH_SPAN);
+                            recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
+                                midpoint(first.1, second.1),
+                                0.0,
+                                TouchPhase::Started,
+                            )));
+                            self.state = TouchGestureState::Pinching {
+                                first,
+                                second,
+                                last_span: span,
+                            };
+                            return recognized;
+                        }
+                        TouchGestureState::PinchResidual { id, position } if id != event.id => {
+                            let first = (id, position);
+                            let second = (event.id, event.position);
+                            let span = touch_distance(first.1, second.1).max(MIN_PINCH_SPAN);
+                            recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
+                                midpoint(first.1, second.1),
+                                0.0,
+                                TouchPhase::Started,
+                            )));
+                            self.state = TouchGestureState::Pinching {
+                                first,
+                                second,
+                                last_span: span,
+                            };
+                            return recognized;
+                        }
+                        other => self.state = other,
+                    }
+                }
                 // A second finger landing while a pan is already underway means this
                 // is a two-finger gesture: take over the touch so its movement scrolls.
                 let promote_to_pan = matches!(self.state, TouchGestureState::Panning { .. });
@@ -717,7 +856,7 @@ impl TouchGestureRecognizer {
                         // is an ordinary pan, so let the pan arm emit it.
                         let axis = dominant_axis(accumulated);
                         self.state = TouchGestureState::Panning { touch, axis };
-                        return self.handle_event_at(event, now);
+                        return self.handle_event_at_with_pinch(event, now, pinch_enabled);
                     }
                 }
                 TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
@@ -772,12 +911,49 @@ impl TouchGestureRecognizer {
                     }));
                     self.state = TouchGestureState::TouchDragging { touch, tap };
                 }
+                TouchGestureState::Pinching {
+                    mut first,
+                    mut second,
+                    mut last_span,
+                } if first.0 == event.id || second.0 == event.id => {
+                    if first.0 == event.id {
+                        first.1 = event.position;
+                    } else {
+                        second.1 = event.position;
+                    }
+                    let new_span = touch_distance(first.1, second.1);
+                    let delta = if new_span >= MIN_PINCH_SPAN {
+                        let d = new_span / last_span - 1.0;
+                        last_span = new_span;
+                        d
+                    } else {
+                        0.0
+                    };
+                    recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
+                        midpoint(first.1, second.1),
+                        delta,
+                        TouchPhase::Moved,
+                    )));
+                    self.state = TouchGestureState::Pinching {
+                        first,
+                        second,
+                        last_span,
+                    };
+                }
+                TouchGestureState::PinchResidual { id, .. } if id == event.id => {
+                    self.state = TouchGestureState::PinchResidual {
+                        id,
+                        position: event.position,
+                    };
+                }
                 other @ (TouchGestureState::Idle
                 | TouchGestureState::Pending { .. }
                 | TouchGestureState::Panning { .. }
                 | TouchGestureState::Caught(_)
                 | TouchGestureState::LongPressing(_)
-                | TouchGestureState::TouchDragging { .. }) => self.state = other,
+                | TouchGestureState::TouchDragging { .. }
+                | TouchGestureState::Pinching { .. }
+                | TouchGestureState::PinchResidual { .. }) => self.state = other,
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
@@ -877,12 +1053,36 @@ impl TouchGestureRecognizer {
                         recognized.push(self.tap(event.position, now));
                     }
                 }
+                TouchGestureState::Pinching { first, second, .. }
+                    if first.0 == event.id || second.0 == event.id =>
+                {
+                    let (lifted_pos, remaining) = if first.0 == event.id {
+                        (event.position, second)
+                    } else {
+                        (event.position, first)
+                    };
+                    recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
+                        midpoint(lifted_pos, remaining.1),
+                        0.0,
+                        TouchPhase::Ended,
+                    )));
+                    self.last_resolved_at = Some(now);
+                    self.state = TouchGestureState::PinchResidual {
+                        id: remaining.0,
+                        position: remaining.1,
+                    };
+                }
+                TouchGestureState::PinchResidual { id, .. } if id == event.id => {
+                    self.last_resolved_at = Some(now);
+                }
                 other @ (TouchGestureState::Idle
                 | TouchGestureState::Pending { .. }
                 | TouchGestureState::Panning { .. }
                 | TouchGestureState::Caught(_)
                 | TouchGestureState::LongPressing(_)
-                | TouchGestureState::TouchDragging { .. }) => self.state = other,
+                | TouchGestureState::TouchDragging { .. }
+                | TouchGestureState::Pinching { .. }
+                | TouchGestureState::PinchResidual { .. }) => self.state = other,
             },
             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
@@ -912,12 +1112,27 @@ impl TouchGestureRecognizer {
                         position: event.position,
                     }));
                 }
+                TouchGestureState::Pinching { first, second, .. }
+                    if first.0 == event.id || second.0 == event.id =>
+                {
+                    recognized.push(RecognizedTouchGesture::Pinch(pinch_event(
+                        midpoint(first.1, second.1),
+                        0.0,
+                        TouchPhase::Cancelled,
+                    )));
+                    self.last_resolved_at = Some(now);
+                }
+                TouchGestureState::PinchResidual { id, .. } if id == event.id => {
+                    self.last_resolved_at = Some(now);
+                }
                 other @ (TouchGestureState::Idle
                 | TouchGestureState::Pending { .. }
                 | TouchGestureState::Panning { .. }
                 | TouchGestureState::Caught(_)
                 | TouchGestureState::LongPressing(_)
-                | TouchGestureState::TouchDragging { .. }) => self.state = other,
+                | TouchGestureState::TouchDragging { .. }
+                | TouchGestureState::Pinching { .. }
+                | TouchGestureState::PinchResidual { .. }) => self.state = other,
             },
         }
         recognized
@@ -1007,7 +1222,9 @@ impl TouchGestureRecognizer {
             | TouchGestureState::Panning { .. }
             | TouchGestureState::Caught(_)
             | TouchGestureState::LongPressing(_)
-            | TouchGestureState::TouchDragging { .. }) => other,
+            | TouchGestureState::TouchDragging { .. }
+            | TouchGestureState::Pinching { .. }
+            | TouchGestureState::PinchResidual { .. }) => other,
         };
     }
 
@@ -1047,7 +1264,9 @@ impl TouchGestureRecognizer {
             | TouchGestureState::Panning { .. }
             | TouchGestureState::Caught(_)
             | TouchGestureState::LongPressing(_)
-            | TouchGestureState::TouchDragging { .. }) => other,
+            | TouchGestureState::TouchDragging { .. }
+            | TouchGestureState::Pinching { .. }
+            | TouchGestureState::PinchResidual { .. }) => other,
         };
     }
 
@@ -2859,6 +3078,195 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.touch_phase, TouchPhase::Started);
+    }
+
+    #[test]
+    fn two_finger_pinch_emits_scale_deltas_and_suppresses_residual_finger() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+
+        // First finger down starts pending; second finger transitions to pinch.
+        assert!(
+            recognizer
+                .handle_event_at_with_pinch(
+                    &touch_event(TouchId(1), TouchPhase::Started, 100., 200.),
+                    now,
+                    true,
+                )
+                .is_empty()
+        );
+        let started = recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(2), TouchPhase::Started, 200., 200.),
+            now + Duration::from_millis(16),
+            true,
+        );
+        let [RecognizedTouchGesture::Pinch(pinch)] = started.as_slice() else {
+            panic!("expected pinch start, got {started:?}");
+        };
+        assert_eq!(pinch.phase, TouchPhase::Started);
+        assert_eq!(pinch.position, point(px(150.), px(200.)));
+        assert_eq!(pinch.delta, 0.0);
+
+        // Spread second finger out: span doubles from 100 to 200 -> delta = +1.0.
+        let moved = recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(2), TouchPhase::Moved, 300., 200.),
+            now + Duration::from_millis(32),
+            true,
+        );
+        let [RecognizedTouchGesture::Pinch(pinch)] = moved.as_slice() else {
+            panic!("expected pinch move, got {moved:?}");
+        };
+        assert_eq!(pinch.phase, TouchPhase::Moved);
+        assert_eq!(pinch.position, point(px(200.), px(200.)));
+        assert!((pinch.delta - 1.0).abs() < 1e-4, "delta {}", pinch.delta);
+
+        // Third finger is ignored while pinching.
+        assert!(
+            recognizer
+                .handle_event_at_with_pinch(
+                    &touch_event(TouchId(3), TouchPhase::Started, 50., 50.),
+                    now + Duration::from_millis(40),
+                    true,
+                )
+                .is_empty()
+        );
+
+        // Lifting second finger ends pinch; remaining finger stays silent until lift.
+        let ended = recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(2), TouchPhase::Ended, 300., 200.),
+            now + Duration::from_millis(48),
+            true,
+        );
+        let [RecognizedTouchGesture::Pinch(pinch)] = ended.as_slice() else {
+            panic!("expected pinch end, got {ended:?}");
+        };
+        assert_eq!(pinch.phase, TouchPhase::Ended);
+
+        // Moving and lifting the residual finger does not emit scroll or tap.
+        assert!(
+            recognizer
+                .handle_event_at_with_pinch(
+                    &touch_event(TouchId(1), TouchPhase::Moved, 140., 200.),
+                    now + Duration::from_millis(64),
+                    true,
+                )
+                .is_empty()
+        );
+        assert!(
+            recognizer
+                .handle_event_at_with_pinch(
+                    &touch_event(TouchId(1), TouchPhase::Ended, 140., 200.),
+                    now + Duration::from_millis(80),
+                    true,
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn second_finger_cancels_pan_or_touch_drag_into_pinch() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+
+        // Start a pan, then land a second finger with pinch enabled.
+        recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(1), TouchPhase::Started, 100., 100.),
+            now,
+            true,
+        );
+        recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(1), TouchPhase::Moved, 130., 100.),
+            now + Duration::from_millis(16),
+            true,
+        );
+        let recognized = recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(2), TouchPhase::Started, 230., 100.),
+            now + Duration::from_millis(32),
+            true,
+        );
+        let [
+            RecognizedTouchGesture::Scroll(scroll),
+            RecognizedTouchGesture::Pinch(pinch),
+        ] = recognized.as_slice()
+        else {
+            panic!("expected cancelled scroll + started pinch, got {recognized:?}");
+        };
+        assert_eq!(scroll.touch_phase, TouchPhase::Cancelled);
+        assert_eq!(pinch.phase, TouchPhase::Started);
+        assert_eq!(pinch.position, point(px(180.), px(100.)));
+
+        // Cancel cleans up immediately.
+        let cancelled = recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(1), TouchPhase::Cancelled, 130., 100.),
+            now + Duration::from_millis(48),
+            true,
+        );
+        let [RecognizedTouchGesture::Pinch(pinch)] = cancelled.as_slice() else {
+            panic!("expected cancelled pinch, got {cancelled:?}");
+        };
+        assert_eq!(pinch.phase, TouchPhase::Cancelled);
+
+        // TouchDragging also cancels cleanly into pinch when a second finger lands.
+        let t2 = now + Duration::from_millis(200);
+        recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(10), TouchPhase::Started, 100., 100.),
+            t2,
+            true,
+        );
+        assert!(recognizer.offer_touch_drag(TouchId(10)).is_some());
+        recognizer.resolve_touch_drag(true);
+        let recognized = recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(11), TouchPhase::Started, 200., 100.),
+            t2 + Duration::from_millis(16),
+            true,
+        );
+        let [
+            RecognizedTouchGesture::TouchDrag(drag),
+            RecognizedTouchGesture::Pinch(pinch),
+        ] = recognized.as_slice()
+        else {
+            panic!("expected cancelled touch drag + started pinch, got {recognized:?}");
+        };
+        assert_eq!(drag.phase, TouchPhase::Cancelled);
+        assert_eq!(pinch.phase, TouchPhase::Started);
+    }
+
+    #[test]
+    fn landing_second_finger_on_residual_resumes_pinch() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+
+        recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(1), TouchPhase::Started, 100., 200.),
+            now,
+            true,
+        );
+        recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(2), TouchPhase::Started, 200., 200.),
+            now + Duration::from_millis(16),
+            true,
+        );
+        recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(2), TouchPhase::Ended, 200., 200.),
+            now + Duration::from_millis(32),
+            true,
+        );
+        // Move residual finger, then put a new second finger down.
+        recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(1), TouchPhase::Moved, 120., 200.),
+            now + Duration::from_millis(48),
+            true,
+        );
+        let resumed = recognizer.handle_event_at_with_pinch(
+            &touch_event(TouchId(3), TouchPhase::Started, 220., 200.),
+            now + Duration::from_millis(64),
+            true,
+        );
+        let [RecognizedTouchGesture::Pinch(pinch)] = resumed.as_slice() else {
+            panic!("expected resumed pinch start, got {resumed:?}");
+        };
+        assert_eq!(pinch.phase, TouchPhase::Started);
+        assert_eq!(pinch.position, point(px(170.), px(200.)));
     }
 
     fn touch_event(id: TouchId, phase: TouchPhase, x: f32, y: f32) -> TouchEvent {
