@@ -2007,6 +2007,21 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn request_activation_token(&self) -> Option<Receiver<String>> {
+        let state = self.borrow();
+        let activation = state.globals.activation.as_ref()?;
+        let context = state.client.activation_context()?;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let token = activation.get_activation_token(
+            &state.globals.qh,
+            PendingActivation::Token(std::sync::Mutex::new(Some(tx))),
+        );
+        token.set_serial(context.serial.as_raw(), &state.globals.seat);
+        token.set_surface(&context.requesting_surface);
+        token.commit();
+        Some(rx)
+    }
+
     fn request_attention(&self) {
         let state = self.borrow();
         if state.active {

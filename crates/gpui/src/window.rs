@@ -7905,6 +7905,13 @@ impl Window {
         self.platform_window.activate_with_token(token);
     }
 
+    /// Requests a one-shot activation token tied to the latest user press
+    /// (Wayland's xdg-activation), so an app launched or signaled from this
+    /// window can come to the foreground.
+    pub fn request_activation_token(&self) -> Option<oneshot::Receiver<String>> {
+        self.platform_window.request_activation_token()
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();

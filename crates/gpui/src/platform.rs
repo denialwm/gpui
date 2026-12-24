@@ -1432,6 +1432,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn activate_with_token(&self, _token: String) {
         self.activate();
     }
+    /// Requests a one-shot Wayland xdg-activation token tied to the latest
+    /// user interaction, for handing focus to a program this app opens.
+    fn request_activation_token(&self) -> Option<oneshot::Receiver<String>> {
+        None
+    }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;
