@@ -10,9 +10,9 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropBlur, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode,
-    CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropBlur, Background, BorderStyle,
+    Bounds, BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DisplayId, DragImage, Edges, Entity, EntityId, EventEmitter,
     FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     HitboxId, Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent,
     KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
@@ -3581,6 +3581,32 @@ impl Window {
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
+    }
+
+    /// Hands an active pointer press to the window system as a drag of
+    /// something of the application's own, which may leave the window. Other
+    /// applications see only `mime_type` and get no data.
+    ///
+    /// Until it ends the pointer's moves over this window arrive as moves with
+    /// the left button held, and a release over it as a mouse up. It ends with
+    /// [`FileDropEvent::Ended`](crate::FileDropEvent::Ended) in this window,
+    /// wherever it was released.
+    ///
+    /// Returns whether it started: only Wayland has it.
+    pub fn start_item_drag(&self, mime_type: &str) -> bool {
+        self.platform_window.start_item_drag(mime_type)
+    }
+
+    /// The picture the pointer carries in the drag that
+    /// [`Self::start_item_drag`] started. It has none until this is called.
+    pub fn set_item_drag_image(&self, image: Option<DragImage>) {
+        // The platform measures in the screen's units.
+        let image = image.map(|image| DragImage {
+            size: image.size.map(|side| side * self.zoom),
+            grip: image.grip.map(|side| side * self.zoom),
+            ..image
+        });
+        self.platform_window.set_item_drag_image(image.as_ref());
     }
 
     /// Sets the width of invisible client-side decorations.

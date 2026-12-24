@@ -43,12 +43,12 @@ use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, KeyboardInset, Modifiers, SystemInsets, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, DragImage,
+    ExternalDragPayload, FrameRequestSource, GpuSpecs, KeyboardInset, Modifiers, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
+    SystemInsets, TextInputConfiguration, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -2301,6 +2301,15 @@ impl PlatformWindow for WaylandWindow {
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
         let state = self.borrow();
         state.client.start_external_drag(&state.surface, payload)
+    }
+
+    fn start_item_drag(&self, mime_type: &str) -> bool {
+        let state = self.borrow();
+        state.client.start_item_drag(&state.surface, mime_type)
+    }
+
+    fn set_item_drag_image(&self, image: Option<&DragImage>) {
+        self.borrow().client.set_item_drag_image(image);
     }
 
     fn start_window_resize(&self, edge: gpui::ResizeEdge) {

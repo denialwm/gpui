@@ -66,8 +66,8 @@ mod visual_test;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
-    Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
-    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
+    DragImage, Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor,
+    GlyphId, GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
     ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
 };
@@ -1500,6 +1500,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }
+    fn start_item_drag(&self, _mime_type: &str) -> bool {
+        false
+    }
+    fn set_item_drag_image(&self, _image: Option<&DragImage>) {}
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
     fn play_system_bell(&self) {}

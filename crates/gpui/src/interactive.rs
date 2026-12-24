@@ -1,6 +1,9 @@
-use crate::{Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, point, seal::Sealed};
+use crate::{
+    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, RenderImage, Size, point,
+    seal::Sealed,
+};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {
@@ -836,6 +839,18 @@ impl ExternalPaths {
 pub enum ExternalDragPayload {
     /// Real on-disk paths, handed to the platform as an outbound file drag.
     Files(FileDragPaths),
+}
+
+/// The picture a pointer carries in a drag started with
+/// [`Window::start_item_drag`](crate::Window::start_item_drag).
+#[derive(Clone)]
+pub struct DragImage {
+    /// Its first frame is shown.
+    pub image: Arc<RenderImage>,
+    /// How large it is shown.
+    pub size: Size<Pixels>,
+    /// Where in it the pointer is.
+    pub grip: Point<Pixels>,
 }
 
 /// Paths handed to the platform for a native file drag. Directory metadata is

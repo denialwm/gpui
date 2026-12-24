@@ -101,6 +101,7 @@ use crate::linux::{
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
         cursor::Cursor,
+        drag_icon::DragIcon,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
         window::WaylandWindow,
@@ -108,7 +109,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorStyle, DevicePixels,
+    AnyWindowHandle, Autocapitalize, Bounds, Capslock, CursorStyle, DevicePixels, DragImage,
     ExternalDragPayload, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
@@ -576,6 +577,13 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    /// Of something of the application's own.
+    item: Option<ItemDrag>,
+}
+
+struct ItemDrag {
+    mime_type: String,
+    icon: DragIcon,
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -761,8 +769,59 @@ impl WaylandClientStatePtr {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            item: None,
         });
         true
+    }
+
+    pub(super) fn start_item_drag(&self, surface: &wl_surface::WlSurface, mime_type: &str) -> bool {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+
+        let Some(window) = get_window(&mut state, &surface.id()) else {
+            return false;
+        };
+        let (Some(data_device_manager), Some(data_device)) = (
+            state.globals.data_device_manager.as_ref(),
+            state.data_device.as_ref(),
+        ) else {
+            return false;
+        };
+
+        let serial = state.serial_tracker.get(SerialKind::MousePress);
+        let source =
+            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
+        source.offer(mime_type.to_string());
+        source.set_actions(DndAction::Move);
+        let icon = DragIcon::new(&state.globals);
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            Some(icon.surface()),
+            serial.as_raw(),
+        );
+
+        state.external_drag = Some(ExternalDrag {
+            source,
+            bytes: Vec::new(),
+            window,
+            item: Some(ItemDrag {
+                mime_type: mime_type.to_string(),
+                icon,
+            }),
+        });
+        true
+    }
+
+    pub(super) fn set_item_drag_image(&self, image: Option<&DragImage>) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let state = &mut *state;
+        if let Some(drag) = &mut state.external_drag
+            && let Some(item) = &mut drag.item
+        {
+            item.icon.show(&state.globals, image).log_err();
+        }
     }
 
     pub(super) fn enable_ime(&self) {
@@ -3218,8 +3277,28 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
-                    let uri_read_generation =
-                        state.drag.begin_uri_read(Point::new(x.into(), y.into()));
+                    let position = Point::new(x.into(), y.into());
+                    // Our own item is back over the window it is from. There
+                    // are no files to read.
+                    if let Some(drag) = &state.external_drag
+                        && let Some(item) = &drag.item
+                    {
+                        if drag.window.surface().id() != surface.id() {
+                            data_offer.destroy();
+                            return;
+                        }
+                        data_offer.accept(serial, Some(item.mime_type.clone()));
+                        data_offer.set_actions(DndAction::Move, DndAction::Move);
+                        state.drag.data_offer = Some(data_offer);
+                        state.drag.window = Some(drag_window);
+                        let input = state.drag.handle_motion(position);
+                        drop(state);
+                        if let Some((drag_window, input)) = input {
+                            drag_window.handle_input(input);
+                        }
+                        return;
+                    }
+                    let uri_read_generation = state.drag.begin_uri_read(position);
 
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
