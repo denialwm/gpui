@@ -3278,15 +3278,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return;
                     };
                     let position = Point::new(x.into(), y.into());
-                    // Our own item is back over the window it is from. There
-                    // are no files to read.
+                    // Our own item is over a window of ours. There are no files
+                    // to read.
                     if let Some(drag) = &state.external_drag
                         && let Some(item) = &drag.item
                     {
-                        if drag.window.surface().id() != surface.id() {
-                            data_offer.destroy();
-                            return;
-                        }
                         data_offer.accept(serial, Some(item.mime_type.clone()));
                         data_offer.set_actions(DndAction::Move, DndAction::Move);
                         state.drag.data_offer = Some(data_offer);
